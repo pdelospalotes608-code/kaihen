@@ -7,7 +7,6 @@ PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 OUT := build
 SOURCES := $(wildcard source/*.cpp)
 OBJECTS := $(patsubst source/%.cpp,$(OUT)/%.o,$(SOURCES))
-OBJECTS += $(OUT)/ips_catalog.o $(OUT)/ips_patch.o
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 CXXFLAGS := $(ARCH) -std=gnu++20 -O2 -Wall -Wextra -Werror \
     -Wno-missing-field-initializers -fno-exceptions -fno-rtti \
@@ -18,7 +17,6 @@ LDFLAGS := $(ARCH) -specs=$(OUT)/switch.specs -Wl,--gc-sections \
 
 all: $(OUT)/main
 
-
 $(OUT):
 	mkdir -p $@
 
@@ -26,12 +24,6 @@ $(OUT)/switch.specs: $(LIBOUNCE)/switch.specs | $(OUT)
 	sed 's|%:getenv(DEVKITPRO /libnx/switch.ld)|$(abspath $(LIBOUNCE))/switch.ld|' $< > $@
 
 $(OUT)/%.o: source/%.cpp | $(OUT)
-	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
-
-$(OUT)/ips_catalog.o: ../common/ips_catalog.cpp ../common/ips_catalog.hpp ../common/ips_patch.hpp | $(OUT)
-	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
-
-$(OUT)/ips_patch.o: ../common/ips_patch.cpp ../common/ips_patch.hpp | $(OUT)
 	$(PREFIX)g++ $(CXXFLAGS) -c $< -o $@
 
 # RO links libounce without its allocator (-lounce_core) and keeps
@@ -46,4 +38,4 @@ clean:
 	rm -rf $(OUT)
 
 -include $(OBJECTS:.o=.d)
-.PHONY: all clean test
+.PHONY: all clean

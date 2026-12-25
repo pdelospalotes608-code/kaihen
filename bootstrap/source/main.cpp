@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "compiler_tls.hpp"
 #include "../../common/domain_mount.hpp"
 #include "../../common/loader_gate.hpp"
@@ -24,15 +9,16 @@
 #include "../../libkaihen/source/plugin_startup.h"
 #include "startup.hpp"
 #include "../../common/policy_package.hpp"
+#include "../../common/ro_dmnt.h"
 #include "../../common/sd_writer.hpp"
-#include "../../hen/source/plugin_image.hpp"
 
 using BootstrapMemory = ounce::RetainedMemory<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapGate = ounce::LoaderGate<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapMount = ounce::DomainMount<ounce::MemoryWriter::RetainedStorage>;
 using BootstrapPackage = ounce::NativePackage<ounce::MemoryWriter::RetainedStorage>;
 
-constexpr u64 kPluginReadyTimeoutNs = 5000000000ull;
+constexpr u64 PluginReadyTimeoutNs = 5000000000ull;
+constexpr u8 GameContentAttributes = 1;
 
 /// What happened to one plugin at startup, for /kaihen/plugin-status.txt.
 enum PluginOutcome : u32 {
@@ -90,10 +76,12 @@ struct LaunchState {
     }
 };
 
+// Bootstrap-only mode bit. It is stripped before pmshellLaunchProgram.
+constexpr u32 LaunchFlagAmWrapper = 0x100;
+
 static Result _launchOpenProcessReader(LaunchState* args) {
     TipcService sm = {};
     tipcCreate(&sm, args->input.sm_session);
-
     const SmServiceName name = smEncodeName("ro:dmnt");
     return tipcDispatchIn(&sm, 1, name,
         .out_handle_attrs = {SfOutHandleAttr_HipcMove},
@@ -106,11 +94,9 @@ static void _launchExchangeMount(LaunchState* args, BootstrapGate& gate,
     for (u32 step = 0; step < 30000 && !args->exchanged; step++) {
         bool ready = false;
         args->result = gate.pending(ready);
-
         if (R_FAILED(args->result)) {
             break;
         }
-
         if (!ready) {
             // Poll completion without calling into the worker's thread
             // runtime while this loop serves Loader's pending mount.
@@ -121,49 +107,40 @@ static void _launchExchangeMount(LaunchState* args, BootstrapGate& gate,
             svcSleepThread(1000000);
             continue;
         }
-
         ounce::DomainEntry before[ounce::MaxDomainEntries], after[ounce::MaxDomainEntries], added;
         u32 before_count = 0, after_count = 0;
         args->mark(BootstrapOperation_Mount);
         args->result = mount.snapshot(before, before_count);
-
         if (R_FAILED(args->result)) {
             break;
         }
-
         alignas(16) u8 request[ounce::LoaderRequestSize];
         args->result = gate.step(request);
         if (R_FAILED(args->result)) {
             break;
         }
-
         args->result = mount.snapshot(after, after_count);
         if (R_FAILED(args->result)) {
             break;
         }
-
         bool target = false;
         args->result = mount.inspectRequest(request, target);
         if (R_FAILED(args->result)) {
             break;
         }
-
         if (target) {
             args->mounts++;
             args->result = mount.added(
                 before, before_count, after, after_count, added);
-
             if (R_FAILED(args->result)) {
                 break;
             }
-
             if (args->mounts == 2) {
                 args->mark(BootstrapOperation_Exchange);
                 args->result = mount.exchange(added);
                 if (R_SUCCEEDED(args->result)) {
                     args->exchanged = true;
                 }
-                
                 break;
             }
         }
@@ -179,13 +156,11 @@ static void _launchRequest(LaunchState* args, BootstrapGate& gate,
     }
 
     args->mark(BootstrapOperation_Launch);
-
     u64 thread = 0;
     tls.suspend();
     args->result = args->input.pthread_create(&thread, 0, ounce::launchFromSdkThread, &args->pm);
     tls.resume();
     args->thread = thread;
-
     if (R_FAILED(args->result)) {
         return;
     }
@@ -262,13 +237,11 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
     if (R_FAILED(rc)) {
         return rc;
     }
-
     args->mark(BootstrapOperation_GameHandles0);
     rc = henAdoptGameHandles0(hen, input.memory.storage, input.gate.workers);
     if (R_FAILED(rc)) {
         return rc;
     }
-
     const Handle handles[] = {
         input.gate.server_copy, input.gate.event_read,
         input.gate.event_write, input.monitor_session,
@@ -279,7 +252,6 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
     if (R_FAILED(rc)) {
         return rc;
     }
-
     rc = henAdoptLoaderRoot(hen, input.loader_root_session);
     if (R_FAILED(rc)) {
         return rc;
@@ -289,10 +261,21 @@ static Result _launchArmGame(LaunchState* args, Service* hen) {
     return henStartGameArm(hen, CUR_PROCESS_HANDLE);
 }
 
+/// Copies the FS process handle to RO, so RO can serve the ldr:ro FS
+/// commands without a per-request handle. Best effort: an older RO without
+/// the command must not stop the boot.
+static void _launchAdoptFilesystem(LaunchState* args) {
+    Service ro = {};
+    serviceCreate(&ro, args->reader_session);
+    (void)serviceDispatch(&ro, RoProcessAdoptCommand,
+        .in_num_handles = 1,
+        .in_handles = { args->input.fs_process },
+    );
+}
+
 static void _launchConnectRo(LaunchState* args, Handle hen_handle) {
     Service ro = {};
     serviceCreate(&ro, args->input.ro_session);
-
     const u64 pid_placeholder = 0;
     u64 hen_pid = 0;
     args->result = serviceDispatchInOut(
@@ -310,22 +293,18 @@ static void _launchPublishPlugin(LaunchState* args, Handle control_session) {
         args->current_outcome = PluginOutcome_Running;
         return;
     }
-
     if (args->plugin_count == HEN_MAX_PLUGINS) {
         args->current_outcome = PluginOutcome_TooManyServices;
         svcCloseHandle(control_session);
         return;
     }
-
     Service hen = {};
     serviceCreate(&hen, args->hen_session);
-    
     const HenPluginRecord record = {args->current_plugin, args->pm.pid};
     args->result = henAdoptPlugin(&hen, &record, control_session);
     svcCloseHandle(control_session);
     if (R_FAILED(args->result))
         return;
-    
     args->plugin_count++;
     args->current_outcome = PluginOutcome_Published;
 }
@@ -344,12 +323,10 @@ static void _launchHandOffToPlugin(LaunchState* args, Handle plugin_handle) {
     Handle sm_session = INVALID_HANDLE;
     Handle fs_root = INVALID_HANDLE;
     Service hen = {};
-
     serviceCreate(&hen, args->hen_session);
     args->result = henCreateServiceManagerSession(&hen, &sm_session);
     if (R_SUCCEEDED(args->result))
         args->result = henCloneFilesystemRoot(&hen, &fs_root);
-    
     if (R_SUCCEEDED(args->result)) {
         Service service = {};
         serviceCreate(&service, plugin_handle);
@@ -357,24 +334,20 @@ static void _launchHandOffToPlugin(LaunchState* args, Handle plugin_handle) {
                                           &release_write, &ready_read,
                                           &control_session);
     }
-
     // The plugin has its copies of both sessions now.
     if (sm_session != INVALID_HANDLE)
         svcCloseHandle(sm_session);
-    
     if (fs_root != INVALID_HANDLE)
         svcCloseHandle(fs_root);
-    
     svcCloseHandle(plugin_handle);
     if (R_FAILED(args->result))
         return;
 
     args->mark(BootstrapOperation_PluginReady);
     args->result = svcSignalEvent(release_write);
-
     Result ready_result = 0;
     if (R_SUCCEEDED(args->result))
-        ready_result = svcWaitSynchronizationSingle(ready_read, kPluginReadyTimeoutNs);
+        ready_result = svcWaitSynchronizationSingle(ready_read, PluginReadyTimeoutNs);
     svcCloseHandle(release_write);
     svcCloseHandle(ready_read);
 
@@ -386,17 +359,13 @@ static void _launchHandOffToPlugin(LaunchState* args, Handle plugin_handle) {
             svcCloseHandle(control_session);
         return;
     }
-
     if (R_FAILED(ready_result))
         args->result = ready_result;
-    
     if (R_FAILED(args->result)) {
         if (control_session != INVALID_HANDLE)
             svcCloseHandle(control_session);
-        
         return;
     }
-
     _launchPublishPlugin(args, control_session);
 }
 
@@ -487,7 +456,7 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
     ounce::DomainMountConfig mount_config = args->input.mount;
     BootstrapPackage package(memory, args->input.fs_root_session);
     args->mark(BootstrapOperation_Package);
-    args->result = package.open(package_path, mount_config);
+    args->result = package.open(package_path, mount_config, GameContentAttributes);
     if (R_SUCCEEDED(args->result)) {
         BootstrapMount mount(memory, mount_config);
         _launchRequest(args, gate, mount, tls);
@@ -527,7 +496,9 @@ static void _launchOne(LaunchState* args, ounce::CompilerTlsScope& tls,
 
     _launchStartProcess(args);
     if (R_SUCCEEDED(args->result)) {
-        if (plugin && args->gate_restore_pending) {
+        if (args->input.flags & LaunchFlagAmWrapper) {
+            args->mark(BootstrapOperation_Complete);
+        } else if (plugin && args->gate_restore_pending) {
             args->mark(BootstrapOperation_Restore);
             args->result = KERNELRESULT(TimedOut);
         } else {
@@ -718,10 +689,6 @@ static void _launchPlugins(LaunchState* args, ounce::CompilerTlsScope& tls,
             __builtin_strcmp(entry.name + length - 4, ".nso"))
             continue;
         entry.name[length - 4] = '\0';
-        // LayeredFS belongs to HEN. An older plugin left on SD must not
-        // install a second set of hooks over the built-in resident.
-        if (ounce::samePluginName(entry.name, "layeredfs"))
-            continue;
 
         _launchPlugin(args, tls, policy, entry.name);
         if (R_FAILED(args->result))
@@ -734,12 +701,14 @@ close_sd:
     fsFsClose(&sd);
 }
 
+
 static void _launchRun(LaunchState* args, ounce::CompilerTlsScope& tls) {
     args->mark(BootstrapOperation_Begin);
     args->result = _launchOpenProcessReader(args);
     if (R_FAILED(args->result)) {
         return;
     }
+    _launchAdoptFilesystem(args);
     SignedPolicy policy = {};
     args->mark(BootstrapOperation_ReadMigrationPolicy);
     args->result = readSignedPolicy(args->input.loader_root_session,
@@ -755,6 +724,11 @@ static void _launchRun(LaunchState* args, ounce::CompilerTlsScope& tls) {
     }
     _launchOne(args, tls, args->input.package_path, false);
     if (R_FAILED(args->result)) {
+        return;
+    }
+    if (args->input.flags & LaunchFlagAmWrapper) {
+        args->result = 0;
+        args->mark(BootstrapOperation_Complete);
         return;
     }
     // A plugin that fails to start stops the plugins after it (it may still
@@ -776,7 +750,7 @@ extern "C" __attribute__((section(".text.entry"))) void* bootstrapMain(void* arg
     state.pm.shell_session = input.shell_session;
     state.pm.monitor_session = input.monitor_session;
     state.pm.program_id = input.program_id;
-    state.pm.flags = input.flags;
+    state.pm.flags = input.flags & ~LaunchFlagAmWrapper;
     state.pm.storage_id = input.storage_id;
     {
         ounce::CompilerTlsScope tls;

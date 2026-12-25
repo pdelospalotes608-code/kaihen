@@ -1,23 +1,6 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
 #include <switch.h>
-#include "ips_patches.hpp"
-#include "application_memory.h"
 #include "handle.hpp"
 #include "fs_memory.h"
 #include "session.h"
@@ -33,7 +16,7 @@ constexpr u64 RegistrationRetryNs = 50000000;
 struct RoPort {
     const char* name;
     u32 space;
-    bool fs_memory; ///< ro:dmnt: FS and application memory access, and diagnostics.
+    bool fs_memory; ///< ro:dmnt: FS memory access and diagnostics.
 };
 constexpr RoPort ServicePorts[PortCount] = {
     {"ldr:ro", 1, false},
@@ -75,13 +58,7 @@ class RoServer {
         }
 
         for (u32 i = 0; i < MaxSessions; i++) {
-            if (sessions_[i].get() != INVALID_HANDLE)
-                continue;
-            if (retry_fs_cleanup_[i]) {
-                cleanup_results_[i] = roFsMemoryClose(&fs_patch_sessions_[i]);
-                retry_fs_cleanup_[i] = R_FAILED(cleanup_results_[i]);
-            }
-            if (R_SUCCEEDED(cleanup_results_[i])) {
+            if (sessions_[i].get() == INVALID_HANDLE) {
                 sessions_[i].reset(session);
                 fs_memory_[i] = ServicePorts[port].fs_memory;
                 clients_[i].port_index = port;
@@ -95,13 +72,8 @@ class RoServer {
     void closeSession(u32 slot) {
         // roSessionClose always releases the client, so the slot can serve
         // the next one; RoDiagnostics counts views it could not unmap.
-        if (fs_memory_[slot]) {
-            cleanup_results_[slot] = roFsMemoryClose(&fs_patch_sessions_[slot]);
-            retry_fs_cleanup_[slot] = R_FAILED(cleanup_results_[slot]);
-        } else {
+        if (!fs_memory_[slot]) {
             roSessionClose(&clients_[slot]);
-            cleanup_results_[slot] = 0;
-            retry_fs_cleanup_[slot] = false;
         }
         fs_memory_[slot] = false;
         sessions_[slot].reset();
@@ -159,8 +131,7 @@ class RoServer {
 
         Handle copied_client = INVALID_HANDLE;
         if (fs_memory_[client]) {
-            if (!roServeApplicationMemory(message, clients_, MaxSessions))
-                roFsMemoryDispatch(message, &fs_patch_sessions_[client]);
+            roFsMemoryDispatch(message);
         } else {
             copied_client = roDispatch(clients_, MaxSessions, client, message);
         }
@@ -177,9 +148,6 @@ class RoServer {
     ounce::HandleOwner sessions_[MaxSessions];
     RoSession clients_[MaxSessions] = {};
     bool fs_memory_[MaxSessions] = {};
-    RoFsPatchSession fs_patch_sessions_[MaxSessions] = {};
-    Result cleanup_results_[MaxSessions] = {};
-    bool retry_fs_cleanup_[MaxSessions] = {};
 };
 
 RoServer g_server;
@@ -195,7 +163,6 @@ void __appInit(void) {
 }
 
 void __appExit(void) {
-    roClosePatchFilesystem();
 }
 }
 

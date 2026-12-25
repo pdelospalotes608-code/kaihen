@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include "sm_proxy.hpp"
 
 #include <cstring>
@@ -73,6 +58,15 @@ void SmProxy::reapFinishedSessions() {
     }
 }
 
+Result SmProxy::openService(const char* name, Handle* out_handle) {
+    if (!name || !name[0] || !out_handle)
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    LockGuard guard(&lock_);
+    if (master_ == INVALID_HANDLE)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    return lookUpService(smEncodeName(name), out_handle);
+}
+
 Result SmProxy::openSession(Handle* out_client) {
     LockGuard guard(&lock_);
     if (master_ == INVALID_HANDLE)
@@ -110,12 +104,6 @@ Result SmProxy::openSession(Handle* out_client) {
     sessions_ = session;
     *out_client = client;
     return 0;
-}
-
-Result SmProxy::openService(const char* name, Handle* out_handle) {
-    if (!name || !out_handle || master_ == INVALID_HANDLE)
-        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    return lookUpService(smEncodeName(name), out_handle);
 }
 
 void SmProxy::sessionMain(void* argument) {

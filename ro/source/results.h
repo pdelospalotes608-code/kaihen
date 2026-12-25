@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 // The results that RO returns.
 #pragma once
 
@@ -40,3 +25,7 @@ constexpr Result RoResult_OsInvalidCurrentMemoryState = MAKERESULT(Module_Os, 51
 // not initialized for its process, or arguments that name nothing RO
 // mapped. The private homebrew commands and the NRR checks use it.
 constexpr Result RoResult_BadRequest = MAKERESULT(Module_Libnx, LibnxError_BadInput);
+
+// The FS patch commands' failures.
+constexpr Result RoResult_PatchMismatch = MAKERESULT(Module_Ro, 1032);     // Expected bytes absent.
+constexpr Result RoResult_PatchVerifyFailed = MAKERESULT(Module_Ro, 1033); // Write did not stick.

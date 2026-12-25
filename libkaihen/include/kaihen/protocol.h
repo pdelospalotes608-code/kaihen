@@ -10,42 +10,13 @@
 #include <switch/types.h>
 
 /// The version of HEN's protocol, in HenStatus::protocol_version.
-#define HEN_PROTOCOL_VERSION 14
+#define HEN_PROTOCOL_VERSION 7
 
 #define HEN_PLUGIN_NAME_SIZE 64
 #define HEN_MAX_PLUGINS 16
 
 /// Private request on the plugin's control session to create a client session.
 #define HEN_PLUGIN_CONTROL_CREATE_SESSION 0
-/// Private request on the plugin's control session to exit. A plugin that
-/// answers it with success cleans up and exits in its own time. One that
-/// answers with an error has nothing to clean up, and HEN ends it.
-#define HEN_PLUGIN_CONTROL_REQUEST_EXIT 1
-
-/// What RO and HEN answer for a command ID they do not have, as Horizon's
-/// CMIF services do: sf (module 10), UnknownCommandId (221). A client can
-/// test for it to detect a command that an older RO or HEN lacks; releases up
-/// to 20261129 answered such a command with libnx's BadInput.
-#define KAIHEN_RESULT_UNKNOWN_COMMAND 0x1ba0a
-
-/// What KaihenRoCommand_WriteCode answers when the code at a range is not the
-/// expected bytes: HomebrewUser (module 348), description 1. RO then wrote
-/// none of the request's ranges.
-#define KAIHEN_RESULT_CODE_MISMATCH 0x35c
-
-/// Results of a plugin action: HomebrewUser (module 348), descriptions 2 to 6.
-/// The file is not a complete NSO. The running plugin was not stopped.
-#define KAIHEN_RESULT_BAD_PLUGIN_FILE 0x55c
-/// The new process exited, or never asked for its services.
-#define KAIHEN_RESULT_PLUGIN_EXITED 0x75c
-/// Another action is running, or a game launch was under way for too long.
-#define KAIHEN_RESULT_PLUGIN_BUSY 0x95c
-/// HEN cannot tell which process is this plugin's, until a console restart.
-#define KAIHEN_RESULT_PLUGIN_UNKNOWN 0xb5c
-/// The plugin was asked to close and still runs after 5 seconds. It goes on
-/// closing (HenPluginState_Closing). Repeat the action to wait 5 seconds
-/// more, or force it.
-#define KAIHEN_RESULT_PLUGIN_STILL_RUNNING 0xd5c
 
 typedef struct {
     char name[HEN_PLUGIN_NAME_SIZE];
@@ -74,66 +45,33 @@ typedef enum {
     /// Publishes several ranges in one request. Input: destination and range
     /// count; send buffers contain KaihenJitRange[] and concatenated bytes.
     KaihenRoCommand_PublishJitRanges = 65015,
-    /// Unloads all NROs of the session: the program and the shared libraries
-    /// that the loader or the program loaded for it. hbloader sends it when
-    /// a program returns. The reply value is the number of NROs unloaded.
-    KaihenRoCommand_ReleaseNros = 65016,
-    /// Maps an image whose code and data must stay together. Input:
-    /// destination, source, size and range count; a send buffer contains
-    /// KaihenJitImageRange[]. The pages that no range covers are R.
-    /// KaihenRoCommand_UnmapJitCode unmaps the image.
-    KaihenRoCommand_MapJitImage = 65017,
-    /// Writes into the caller's own code: its executable and read-only
-    /// module segments, which the process cannot write itself. Input: range
-    /// count; send buffers contain KaihenCodeWrite[] and the bytes of each
-    /// range in order, its expected bytes first when it has
-    /// KaihenCodeWriteFlag_CheckExpected. The reply value is the number of
-    /// ranges written.
-    KaihenRoCommand_WriteCode = 65018,
-    /// Gives RO the caller's process handle, copied as Initialize copies it,
-    /// without making the session the process's NRO context: the process
-    /// can still send Initialize on a session of its own, as a game that
-    /// loads NROs through nn::ro does. The session can send kaiHEN's
-    /// commands but not the NRO and NRR commands, and RO finds the process
-    /// for KaihenRoMemoryCommand_GetApplicationProcess while it is open. A
-    /// module in a game sends it to attach the game to kaiHEN.
-    KaihenRoCommand_AttachProcess = 65019,
+    /// Queries one mapping of the FS process RO adopted at startup: input
+    /// the FS process ID and an address, reply RoProcessQueryResult.
+    KaihenRoCommand_FsQuery = 65016,
+    /// Reads FS process memory: input RoProcessMemoryRequest, one receive
+    /// buffer of the bytes read.
+    KaihenRoCommand_FsRead = 65017,
+    /// Patches FS code memory: input RoProcessMemoryRequest, send buffers
+    /// with the expected and replacement bytes, reply RoProcessPatchResult.
+    KaihenRoCommand_FsPatch = 65018,
+    /// Reports whether RO holds the adopted FS process: reply KaihenFsStatus.
+    KaihenRoCommand_FsStatus = 65019,
 } KaihenRoCommand;
 
-/// The most ranges, bytes per range and bytes in all that one
-/// KaihenRoCommand_WriteCode request may carry.
-#define KAIHEN_CODE_WRITE_MAX_RANGES 64
-#define KAIHEN_CODE_WRITE_MAX_RANGE_SIZE 0x1000
-#define KAIHEN_CODE_WRITE_MAX_PAYLOAD 0x10000
-
-typedef enum {
-    /// The range's expected bytes precede its replacement in the payload.
-    /// RO compares every such range before it writes any.
-    KaihenCodeWriteFlag_CheckExpected = BIT(0),
-} KaihenCodeWriteFlag;
-
-/// A range of KaihenRoCommand_WriteCode: an address in the caller's own
-/// code, and KaihenCodeWriteFlag bits. Ranges are written in list order.
+/// The reply of KaihenRoCommand_FsStatus. process_id and program_id are
+/// zero until the bootstrap has copied the FS process handle to RO.
 typedef struct {
-    u64 address;
-    u32 size;
-    u32 flags;
-} KaihenCodeWrite;
+    u64 process_id;       ///< The adopted FS process, or 0.
+    u64 program_id;      ///< The program ID read from that handle.
+    u32 adopted;          ///< 1 when RO holds the FS process handle.
+    u32 program_verified; ///< 1 when program_id is the FS program ID.
+} KaihenFsStatus;
 
 /// A byte range within a JIT mapping. Payload bytes follow range order.
 typedef struct {
     u64 offset;
     u64 size;
 } KaihenJitRange;
-
-/// Pages of an image and their permission: Perm_R, Perm_Rw or Perm_Rx.
-/// Ranges are page-aligned and in ascending order, and do not overlap.
-typedef struct {
-    u64 offset;
-    u64 size;
-    u32 permission;
-    u32 reserved;
-} KaihenJitImageRange;
 
 /// RO's local view of a persistent JIT alias, returned by MapJitAlias.
 typedef struct {
@@ -146,52 +84,9 @@ typedef struct {
 
 #ifdef __cplusplus
 static_assert(sizeof(KaihenJitAliasInfo) == 24, "JIT alias info layout");
-static_assert(sizeof(KaihenJitImageRange) == 24, "JIT image range layout");
-static_assert(sizeof(KaihenCodeWrite) == 16, "code write layout");
 #else
 _Static_assert(sizeof(KaihenJitAliasInfo) == 24, "JIT alias info layout");
-_Static_assert(sizeof(KaihenJitImageRange) == 24, "JIT image range layout");
-_Static_assert(sizeof(KaihenCodeWrite) == 16, "code write layout");
 #endif
-
-/// RO's commands for the running application's memory, on its ro:dmnt
-/// service, as dmnt:cht offers a cheat program on Atmosphère. Each takes a
-/// COPY of the application's process handle, except GetApplicationProcess,
-/// which returns one. RO answers only for an application process: one with
-/// a game's program ID, of which only one runs at a time.
-typedef enum {
-    /// Input: the application's process ID. Returns a COPY of its process
-    /// handle when the application has an ldr:ro session with RO, as a game
-    /// that loads NROs, every program that hbloader starts and, while
-    /// [modules] attach of kaiHEN's configuration is on, every Switch 2 game
-    /// have. Otherwise returns NotFound.
-    KaihenRoMemoryCommand_GetApplicationProcess = 0x524f0030,
-    /// Input: KaihenApplicationMemoryRange with size 0. Returns MemoryInfo
-    /// of the region that holds the address, in a receive buffer.
-    KaihenRoMemoryCommand_QueryApplicationMemory = 0x524f0031,
-    /// Input: KaihenApplicationMemoryRange. Returns the bytes in a receive
-    /// buffer of the range's size.
-    KaihenRoMemoryCommand_ReadApplicationMemory = 0x524f0032,
-    /// Input: KaihenApplicationMemoryRange, and the bytes in a send buffer of
-    /// the range's size. Writes to executable memory are published to every
-    /// core's instruction fetch.
-    KaihenRoMemoryCommand_WriteApplicationMemory = 0x524f0033,
-} KaihenRoMemoryCommand;
-
-/// The most bytes that one read or write of application memory may carry.
-/// A range lies within one memory region of the application's code or data,
-/// or of code that it generates. The kernel does not let RO map heap memory:
-/// code inside the application reaches its heap directly.
-#define KAIHEN_APPLICATION_READ_MAX 0x400000
-#define KAIHEN_APPLICATION_WRITE_MAX 0x10000
-
-/// A range of the application's memory. process_id must be that of the
-/// process handle that the request copies.
-typedef struct {
-    u64 process_id;
-    u64 address;
-    u64 size;
-} KaihenApplicationMemoryRange;
 
 /// HEN's commands on a homebrew session.
 typedef enum {
@@ -215,218 +110,51 @@ typedef enum {
     /// it to Switch 2 programs as their fsp-ldr override. Every clone shares
     /// the root's object: a client must not send SetCurrentProcess on it.
     HenHomebrewCommand_GetLoaderRoot = 23,
-    /// Returns HenLayeredFsStatus for the built-in FS resident.
-    HenHomebrewCommand_GetLayeredFsStatus = 24,
-    /// Reports the application creation hook and the last resume. It has
-    /// the number of HenControlCommand_GetApplicationLaunchStatus, which HEN
-    /// answers on every kind of session.
-    HenHomebrewCommand_GetApplicationLaunchStatus = 25,
-    /// Returns a COPY of the current application's process handle when RO
-    /// has supplied that handle to HEN. Otherwise returns NotFound.
-    HenHomebrewCommand_GetCurrentGameProcessHandle = 26,
-    /// Returns a COPY of FS's process handle, for kaihen/patch.h. Returns
-    /// NotInitialized until the bootstrap has given HEN the handle.
-    HenHomebrewCommand_GetFilesystemProcess = 27,
-    /// Takes HenPluginActionRequest and starts, stops or restarts a plugin.
-    /// The reply only says that HEN accepted it: GetPluginActionStatus
-    /// follows it. A HEN without it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
-    HenHomebrewCommand_RunPluginAction = 100,
-    /// Returns HenPluginActionStatus of the last action.
-    HenHomebrewCommand_GetPluginActionStatus = 101,
-    /// Takes a u32 index and returns the HenPluginName of a running plugin,
-    /// with or without a service. NotFound ends the list.
-    HenHomebrewCommand_GetRunningPluginName = 102,
-    /// Takes HenPluginName and returns HenPluginProcess.
-    HenHomebrewCommand_GetPluginProcess = 103,
-    /// Returns HenReloadStatus.
-    HenHomebrewCommand_GetReloadStatus = 105,
-    /// Withdraws a reload that has changed nothing yet. One that is already
-    /// running then ends with HenReloadPhase_Failed. Returns NotFound when
-    /// there is none, or when it may be too late: GetReloadStatus says what
-    /// happens.
-    HenHomebrewCommand_CancelReload = 106,
-    /// Replaces the running HEN with /kaihen/bin/hen/main and RO with
-    /// /kaihen/bin/ro/main, without a restart of the console, and starts the
-    /// plugins again. The calling application stays open; HEN waits until no
-    /// other one runs. Returns a session that the new HEN answers, as this one
-    /// is answered now. It closes when the reload fails. Closing the session
-    /// that the command was sent on, as the application's exit does, withdraws
-    /// the reload as CancelReload does. Plugins cannot use it. A HEN without it
-    /// answers KAIHEN_RESULT_UNKNOWN_COMMAND.
-    HenHomebrewCommand_ReloadHenFromApplication = 107,
+    /// Takes HenNotification and posts it to the home menu's overlay queue.
+    HenHomebrewCommand_SendNotification = 24,
+    /// Returns the notification setting as one byte (0 or 1).
+    HenHomebrewCommand_GetNotificationSetting = 25,
+    /// Takes the notification setting as one byte and persists it.
+    HenHomebrewCommand_SetNotificationSetting = 26,
+    /// Opens adraw:a and asks for its applet sessions. Returns
+    /// HenAdrawProbeResult. Read-only capability probe.
+    HenHomebrewCommand_ProbeAdraw = 27,
 } HenHomebrewCommand;
 
-typedef enum {
-    /// Starts /kaihen/plugins/<name>.nso. Fails when the plugin runs.
-    HenPluginAction_Start = 1,
-    /// Asks the plugin to close, and waits up to 5 seconds for it. It stays
-    /// stopped until it is started, or the console restarts.
-    HenPluginAction_Stop = 2,
-    /// Stops the plugin when it runs, and starts it from its current file.
-    HenPluginAction_Restart = 3,
-    /// As Stop and Restart, but ends the plugin at once, without asking it.
-    HenPluginAction_ForceStop = 4,
-    HenPluginAction_ForceRestart = 5,
-} HenPluginAction;
-
 typedef struct {
-    HenPluginName name; ///< The plugin's SD filename without .nso.
-    u32 action;         ///< HenPluginAction
-    u32 reserved;
-} HenPluginActionRequest;
+    u32 open_result;
+    u32 root1;
+    u32 root2;
+} HenAdrawProbeResult;
 
+/// Verified OVLN operation numbers that render a home-menu toast. The text is
+/// a fixed localized system message; the body supplies numeric arguments.
+/// Others are not enumerated until their message text is recovered.
 typedef enum {
-    HenPluginActionPhase_None,     ///< No action since HEN started.
-    HenPluginActionPhase_Waiting,  ///< Waiting for a game launch to finish.
-    HenPluginActionPhase_Running,
-    HenPluginActionPhase_Finished, ///< result and outcome are final.
-} HenPluginActionPhase;
+    /// "Play-time limit" notice; body is a u32 count of minutes.
+    HenNotificationOperation_PlayTimeNotice = 19000,
+    /// "Play time extended!"; no body.
+    HenNotificationOperation_PlayTimeExtended = 18001,
+    /// "Ready to play!"; no body. Used as the launch/welcome toast.
+    HenNotificationOperation_ReadyToPlay = 5002,
+} HenNotificationOperation;
 
-/// The step an action reached.
-typedef enum {
-    HenPluginStage_None,
-    HenPluginStage_OpenProcessManager,
-    HenPluginStage_Package, ///< Checking the file and writing its package.
-    HenPluginStage_Stop,
-    HenPluginStage_Launch,
-    HenPluginStage_Restore, ///< Giving Loader its session back.
-    HenPluginStage_Start,
-    HenPluginStage_Handoff, ///< Waiting for the plugin to take its services.
-    HenPluginStage_Ready,   ///< Waiting for the plugin's ready event.
-    HenPluginStage_Done,
-} HenPluginStage;
-
-typedef enum {
-    HenPluginOutcome_None,
-    HenPluginOutcome_Stopped,
-    HenPluginOutcome_Running,         ///< Ready; it has no service.
-    HenPluginOutcome_Published,       ///< Ready, and HEN lists its service.
-    HenPluginOutcome_NotReady,        ///< Runs, but was not ready in 5 seconds.
-    HenPluginOutcome_TooManyServices, ///< Ready, but HEN's service list is full.
-} HenPluginOutcome;
-
+/// A notification for the home menu's overlay queue (nn::psc OVLN).
+///
+/// The queue renders fixed system notifications chosen by @ref operation.
+/// The firmware does not expose an operation that carries arbitrary text:
+/// the operation selects a localized message and @ref body supplies its
+/// numeric or identity arguments. @ref body_size must not exceed 120.
 typedef struct {
-    u32 phase;      ///< HenPluginActionPhase
-    u32 stage;      ///< HenPluginStage
-    Result result;
-    u32 outcome;    ///< HenPluginOutcome
-    u64 process_id; ///< The plugin's new process, or zero.
-} HenPluginActionStatus;
-
-typedef enum {
-    HenReloadPhase_None,     ///< No reload was asked for.
-    HenReloadPhase_Waiting,  ///< Waiting for the running application to close.
-    HenReloadPhase_Running,  ///< This HEN is starting the new one.
-    HenReloadPhase_Failed,   ///< result and stage say why. The old HEN goes on.
-    HenReloadPhase_Plugins,  ///< This HEN is the new one, and starts the plugins.
-    HenReloadPhase_Finished, ///< This HEN is the new one, and has finished.
-} HenReloadPhase;
-
-/// The step a reload reached.
-typedef enum {
-    HenReloadStage_None,
-    HenReloadStage_CheckRo,      ///< The running RO is too old: restart the console.
-    HenReloadStage_StartProcess, ///< Reading the file and starting the new HEN.
-    HenReloadStage_HandOver,     ///< The new HEN took no handover from this one.
-    HenReloadStage_CheckIdle,    ///< An application was started meanwhile.
-    HenReloadStage_LayeredFs,    ///< Taking LayeredFS out of FS.
-    HenReloadStage_Plugins,      ///< Stopping the plugins.
-    HenReloadStage_SwitchRo,
-    HenReloadStage_Finish,
-    /// The new HEN replaces RO. With HenReloadPhase_Finished, the old RO still
-    /// runs, and result says why. With HenReloadPhase_Failed, RO is gone, and
-    /// the console must be restarted.
-    HenReloadStage_ReplaceRo,
-} HenReloadStage;
-
-typedef struct {
-    u32 phase;            ///< HenReloadPhase
-    u32 stage;            ///< HenReloadStage
-    Result result;
-    u32 reload_count;     ///< Reloads since the console started.
-    u32 plugins_started;  ///< By this HEN, after a reload.
-    u32 plugins_failed;
-} HenReloadStatus;
-
-typedef enum {
-    HenPluginState_Stopped,
-    HenPluginState_Running,
-    /// Started at boot, but HEN cannot tell which process it is.
-    HenPluginState_Unknown,
-    /// Was asked to close, and has not exited yet. HEN does not open it.
-    HenPluginState_Closing,
-} HenPluginState;
-
-typedef struct {
-    u64 process_id; ///< Zero when Stopped or Unknown.
-    u32 state;      ///< HenPluginState
-    u32 reserved;
-} HenPluginProcess;
-
-typedef struct {
-    Result hook_result;       ///< Result of the most recent hook registration.
-    Result resume_result;     ///< Result of the most recent StartProcess call.
-    u64 process_id;           ///< Last application process observed.
-    u64 program_id;           ///< Its program ID, when the query succeeded.
-    u32 observed_count;      ///< Creation events received.
-    u32 resumed_count;       ///< Processes started by HEN.
-    u32 overlay_stage;       ///< Last pre-start LayeredFS operation entered.
-    Result overlay_result;   ///< Result after that operation returned.
-    u32 overlay_files;       ///< Files found in the last title's mod folder.
-    u32 overlay_published;   ///< Views successfully published before start.
-    /// The fsp-srv command that opened the last title's RomFS: 205
-    /// (OpenDataStorageWithProgramIndex), 200 (ByCurrentProcess), or 0.
-    u32 overlay_route;
-} HenApplicationLaunchStatus;
-
-typedef enum {
-    HenLayeredFsPhase_Waiting,
-    HenLayeredFsPhase_Preparing,
-    HenLayeredFsPhase_InstallingTail,
-    HenLayeredFsPhase_GrowingHeap,
-    HenLayeredFsPhase_StagingImage,
-    HenLayeredFsPhase_CleaningImage,
-    HenLayeredFsPhase_MappingCode,
-    HenLayeredFsPhase_TestingCode,
-    HenLayeredFsPhase_VerifyingCode,
-    HenLayeredFsPhase_Activating,
-    HenLayeredFsPhase_Ready,
-    HenLayeredFsPhase_Failed,
-    /// HEN could not restore FS's native code entries, or the memory
-    /// channel to FS is no longer trusted. Game arming stops for this boot.
-    HenLayeredFsPhase_Unsafe,
-    /// Mods are off for this boot; disabled_reason says why. Games start
-    /// stock, and the R-held launch of the homebrew menu still works.
-    HenLayeredFsPhase_Disabled,
-} HenLayeredFsPhase;
-
-/// Why LayeredFS is disabled (HenLayeredFsPhase_Disabled).
-typedef enum {
-    /// [layeredfs] enabled = 0 in sdmc:/kaihen/config/kaihen.ini.
-    HenLayeredFsDisabledReason_UserSwitch = 1,
-    /// Publishing a view into FS failed, and HEN stopped publishing views.
-    /// (A slow preparation does not disable LayeredFS: that launch starts
-    /// without its view, as GetApplicationLaunchStatus reports.)
-    HenLayeredFsDisabledReason_PublicationFailed = 3,
-    /// HEN was reloaded, and the old one could not take all of LayeredFS out
-    /// of FS. Mods work again after a restart of the console.
-    HenLayeredFsDisabledReason_ReloadNeedsRestart = 4,
-} HenLayeredFsDisabledReason;
-
-typedef struct {
-    HenLayeredFsPhase phase;
-    Result result;
-    union {
-        u64 codefs_binding_table; ///< Valid when phase is Ready.
-        u64 failure_step;         ///< Valid when result is nonzero.
-        u64 disabled_reason;      ///< HenLayeredFsDisabledReason, when Disabled.
-    };
-} HenLayeredFsStatus;
+    u32 operation; ///< OVLN operation number.
+    u32 body_size; ///< Used bytes in body.
+    u8 body[120];  ///< Operation-specific arguments.
+} HenNotification;
 
 #ifdef __cplusplus
-static_assert(sizeof(HenLayeredFsStatus) == 16, "LayeredFS status layout");
+static_assert(sizeof(HenNotification) == 128, "HenNotification layout");
 #else
-_Static_assert(sizeof(HenLayeredFsStatus) == 16, "LayeredFS status layout");
+_Static_assert(sizeof(HenNotification) == 128, "HenNotification layout");
 #endif
 
 /// The reply of HenHomebrewCommand_GetStatus.

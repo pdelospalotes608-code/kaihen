@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 // RO's ldr:ro client contexts (session.cpp) and NRO mapping (mapping.cpp).
 #pragma once
 
@@ -23,12 +8,8 @@
 #include "wire.h"
 
 constexpr u32 RoMaxNrr = 8;
-/// The JIT mappings that RO records for all its client contexts together.
-/// Only homebrew sends the JIT commands, so the contexts share one table.
-constexpr u32 RoMaxJit = 4096;
-/// The most of them one client context may hold, so that one program cannot
-/// take the whole table from the others.
-constexpr u32 RoMaxJitPerClient = RoMaxJit - 512;
+constexpr u32 RoMaxNro = 8;
+constexpr u32 RoMaxJit = 512;
 
 /// What RO has mapped for a loaded image, in RoLoadedImage::mapped.
 enum RoImageState : u32 {
@@ -58,11 +39,8 @@ struct RoLoadedImage {
     u32 mapped; ///< RoImageState bits.
 };
 
-struct RoSession;
-
-/// Generated code that RO mapped executable for a client (the JIT commands).
+/// Generated code that RO mapped executable for its process (the JIT commands).
 struct RoJitMapping {
-    const RoSession* owner;
     u64 destination;
     u64 source;
     u64 size;    ///< Zero for a free entry.
@@ -73,17 +51,11 @@ struct RoJitMapping {
 struct RoSession {
     u32 port_index;
     u64 process_id;
-    Handle process_handle; ///< Copied by Initialize or AttachProcess; owned.
-    /// Bound by AttachProcess: the session holds the process handle but is
-    /// not the process's NRO context, and it cannot load NROs.
-    bool attached;
+    Handle process_handle; ///< Copied by Initialize; owned.
     u64 nrr_source[RoMaxNrr];
     u64 nrr_size[RoMaxNrr];
-    /// The client's NROs: a program and each of its shared libraries is one.
-    /// The array grows as the client loads more, so their number has no
-    /// limit but RO's memory. A record with mapped == 0 is free. Owned.
-    RoLoadedImage* nro;
-    u32 nro_capacity;
+    RoLoadedImage nro[RoMaxNro];
+    RoJitMapping jit[RoMaxJit];
 };
 
 /**
@@ -111,10 +83,6 @@ Result roUnmapImage(Handle process, RoLoadedImage* record);
  * @return The last unmap failure, or success.
  */
 Result roSessionClose(RoSession* s);
-
-/// The process handle of a client context or attached session for
-/// @p process_id, or INVALID_HANDLE. The session keeps the handle.
-Handle roFindClientProcess(const RoSession* sessions, u32 num_sessions, u64 process_id);
 
 /// Answers one request on ldr:ro session @p index of @p sessions.
 /// A returned handle was copied in the reply and must be closed after sending it.

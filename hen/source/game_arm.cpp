@@ -1,30 +1,14 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #include <cstring>
+#include <cstdio>
 #include <switch.h>
 #include "game_arm.hpp"
-#include "layeredfs_heap_channel.hpp"
-#include "../../common/control.h"
-#include "../../layeredfs/codefs_bindings.hpp"
-#include "../../layeredfs/program_id.hpp"
 #include "../../common/package.hpp"
 #include "../../common/result.hpp"
 #include "../../libkaihen/source/cmif_server.hpp"
 #include "../../common/policy_package.hpp"
+#include "../../common/sd_writer.hpp"
+#include "redirects.hpp"
 #include <switch/arm/counter.h>
 
 namespace {
@@ -37,8 +21,13 @@ constexpr Result PathNotFound = MAKERESULT(2, 1);
 /// The content attributes of the game's code file system, in Loader's
 /// OpenCodeFileSystem request and in readSignedPolicy.
 constexpr u32 GameAttributes = 1;
-/// The content attributes of a Switch 1 game's code mount.
-constexpr u32 Switch1CodeAttributes = 0;
+// Native titles observed here use the 0x04 namespace. This is the Switch 2
+// analogue of Atmosphere's ncm::IsApplicationId range check. Live
+// observation: only cartridge launches of native titles traverse the
+// parked Loader session at all; digital and Switch 1 compat launches never
+// reach this gate, so the range only ever sees cartridge program ids.
+constexpr u64 ApplicationProgramIdMin = 0x0400000000010000ull;
+constexpr u64 ApplicationProgramIdMax = 0x04ffffffffffffffull;
 constexpr u32 NativeNpadRevision = 5;
 constexpr char GamePackagePath[] = "@Sdcard:/kaihen/bin/game/exefs.nsp";
 constexpr char GameMainPath[] = "/kaihen/bin/game/main";
@@ -48,21 +37,19 @@ constexpr char GamePackageFile[] = "/kaihen/bin/game/exefs.nsp";
 /// a second, while the game runs.
 constexpr u32 CaptureAttempts = 20;
 constexpr u64 CaptureIntervalNs = 1000000000;
-constexpr HidNpadIdType InputIds[] = {
-    HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
-    HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
-    HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
-};
-/// How long sampleOverrideButton waits for each controller to post a new
-/// sample.
+/// How long sampleArm waits for each controller to post a new sample.
 constexpr u64 InputSampleIntervalNs = 50000000;
-/// How long Loader stays parked for a game's second code mount. It never
-/// comes when Loader was parked between the two.
-constexpr u64 SecondMountWaitNs = 5000000000;
+/// How long a swapped launch may take to produce its process before the
+/// arm cycle resets. A failed launch never reports an exit; without this
+/// budget one bad package wedges every later launch.
+constexpr u64 LaunchTimeoutNs = 15000000000ull;
+/// How long an armed launch with no entry is observed with the gate parked
+/// and nothing swapped, so the full mount train of a real launch is
+/// recorded. The launch itself is served genuinely throughout.
+constexpr u64 ObserveWindowNs = 30000000000ull;
 
-/// Switch 2 games and Switch 2 Editions (04 IDs) and Switch 1 games (01).
 bool isApplicationProgram(u64 program_id) {
-    return LayeredFs::isApplicationProgramId(program_id);
+    return program_id >= ApplicationProgramIdMin && program_id <= ApplicationProgramIdMax;
 }
 
 /// The value of a fault trace: the trace point that preceded the fault in the
@@ -79,6 +66,48 @@ bool containsEntry(const ounce::DomainEntry entries[ounce::MaxDomainEntries], u3
         }
     }
     return false;
+}
+
+/// Rolling record of the requests observed during one launch train. The
+/// last lines are kept; the whole buffer is rewritten on every request.
+namespace {
+char g_train[2048] = {};
+u32 g_train_length = 0;
+} // namespace
+
+void appendTrain(const char* line) {
+    const u32 length = (u32)std::strlen(line);
+    if (g_train_length + length + 1 > sizeof(g_train)) {
+        // Drop the oldest half to make room.
+        u32 kept = g_train_length / 2;
+        kept -= kept % 64;
+        std::memmove(g_train, g_train + g_train_length - kept, kept);
+        g_train_length = kept;
+    }
+    std::memcpy(g_train + g_train_length, line, length);
+    g_train_length += length;
+    g_train[g_train_length] = '\0';
+}
+
+const char* trainBuffer() {
+    return g_train;
+}
+
+/// Writes one small record to the SD card so an armed launch's decision is
+/// readable after the fact. Each record overwrites the previous one; write
+/// failures are ignored, the in-memory trace stays the authority.
+void logRecord(Handle fs_root, const char* path, const char* text) {
+    if (fs_root == INVALID_HANDLE)
+        return;
+    const size_t length = std::strlen(text);
+    SdWriter writer;
+    if (R_FAILED(writer.begin(fs_root, path, length)))
+        return;
+    if (R_FAILED(writer.write(text, length))) {
+        writer.close();
+        return;
+    }
+    writer.finish();
 }
 
 } // namespace
@@ -158,11 +187,8 @@ bool GameArm::processExists(u64 process_id) {
     if (monitor_ == INVALID_HANDLE) {
         return true;
     }
-    // The same session that openPackage installs for game arming. It is left
-    // alone once installed: PluginLauncher's thread uses it too.
-    if (!serviceIsActive(pmdmntGetServiceSession())) {
-        serviceCreate(pmdmntGetServiceSession(), monitor_);
-    }
+    // The same session that openPackage installs for game arming.
+    serviceCreate(pmdmntGetServiceSession(), monitor_);
     u64 program_id = 0;
     return pmdmntGetProgramId(&program_id, process_id) != ProcessNotFound;
 }
@@ -202,133 +228,6 @@ Result GameArm::start(Handle filesystem_root, Handle bootstrap_process) {
     state_ = State::OpenPackage;
     status_.phase = HenGamePhase_OpeningPackage;
     return 0;
-}
-
-Result GameArm::handOver(Service* hen) const {
-    R_UNLESS(started_, UnexpectedState);
-    // This HEN has completed the bootstrap's pending restore.
-    HenGameConfig config = configuration_;
-    config.bootstrap_restore_pending = 0;
-    R_TRY(henConfigureGame(hen, &config));
-    R_TRY(henAdoptGameHandles0(hen, memory_config_.storage, gate_config_.workers));
-    const Handle handles[] = {
-        gate_config_.server_copy, gate_config_.event_read, gate_config_.event_write,
-        monitor_, reader_session_, filesystem_process_, filesystem_notifier_,
-    };
-    R_TRY(henAdoptGameHandles1(hen, handles));
-    R_TRY(henAdoptLoaderRoot(hen, loader_root_));
-    return henStartGameArm(hen, CUR_PROCESS_HANDLE);
-}
-
-Result GameArm::setLayeredFsBindingTable(u64 address) {
-    R_UNLESS(started_ && memory_ && state_ == State::WaitForInput,
-             UnexpectedState);
-    R_UNLESS(!layeredfs_binding_table_ && address && !(address & 7),
-             UnexpectedState);
-    layeredfs_binding_table_ = address;
-    return 0;
-}
-
-Result GameArm::replaceReaderSession(Handle session) {
-    if (!started_ || memory_) {
-        svcCloseHandle(session);
-        return UnexpectedState;
-    }
-    ounce::closeHandle(&reader_session_);
-    reader_session_ = session;
-    return 0;
-}
-
-bool GameArm::canInstallLayeredFs() const {
-    return started_ && memory_ && state_ == State::WaitForInput;
-}
-
-bool GameArm::gateIsFree() const {
-    return started_ && memory_ &&
-        (state_ == State::WaitForInput || state_ == State::WaitExit);
-}
-
-bool GameArm::releasePackage() {
-    if (!package_) return true;
-    if (state_ != State::WaitExit) return false;
-    ounce::DomainEntry entries[ounce::MaxDomainEntries];
-    u32 count = 0;
-    GameMount mount(*memory_, mount_config_);
-    if (R_FAILED(mount.snapshot(entries, count)) ||
-        containsEntry(entries, count, code_.address)) {
-        return false;
-    }
-    package_->close();
-    package_.reset();
-    return R_SUCCEEDED(publishCodeFsDonor(0));
-}
-
-bool GameArm::holdsLoader() const {
-    return state_ == State::ParkGate || state_ == State::WaitRequest ||
-        state_ == State::RecoveringGate;
-}
-
-Handle GameArm::filesystemProcessHandle() const {
-    return filesystem_process_;
-}
-
-u64 GameArm::filesystemDomainTable() const {
-    return mount_config_.table;
-}
-
-const ounce::RetainedMemoryConfig& GameArm::memoryChannel() const {
-    return memory_config_;
-}
-
-/// Names the Switch 1 game whose code mounts serve nx-hbloader as rtld, or
-/// clears it with zero (codefs_bindings.hpp homebrew_program_id).
-Result GameArm::publishHomebrewProgram(u64 program_id) {
-    if (!layeredfs_binding_table_) {
-        return program_id ? MAKERESULT(Module_Libnx, LibnxError_NotInitialized) : 0;
-    }
-    const u64 address = layeredfs_binding_table_ +
-        offsetof(LayeredFs::CodeFsBindingTable, homebrew_program_id);
-    LayeredFsHeapChannel channel(memory_config_.storage,
-                                 memory_config_.pointer_offset,
-                                 memory_config_.data_offset);
-    R_TRY(channel.begin());
-    Result rc = channel.write(address, &program_id, sizeof(program_id));
-    if (R_SUCCEEDED(rc)) {
-        u64 observed = 0;
-        rc = channel.read(address, &observed, sizeof(observed));
-        if (R_SUCCEEDED(rc) && observed != program_id) rc = UnexpectedState;
-    }
-    const Result restore = channel.restore();
-    if (R_FAILED(rc)) return rc;
-    if (R_FAILED(restore)) return restore;
-    published_homebrew_program_ = program_id;
-    return 0;
-}
-
-Result GameArm::publishCodeFsDonor(u64 object) {
-    if (!layeredfs_binding_table_) return 0;
-    const u64 address = layeredfs_binding_table_ +
-        offsetof(LayeredFs::CodeFsBindingTable, excluded_donor_object);
-    LayeredFsHeapChannel channel(memory_config_.storage,
-                                 memory_config_.pointer_offset,
-                                 memory_config_.data_offset);
-    R_TRY(channel.begin());
-
-    u64 observed = 0;
-    Result rc = channel.read(address, &observed, sizeof(observed));
-    if (R_SUCCEEDED(rc) && observed != published_donor_object_)
-        rc = UnexpectedState;
-    if (R_SUCCEEDED(rc))
-        rc = channel.write(address, &object, sizeof(object));
-    if (R_SUCCEEDED(rc)) {
-        rc = channel.read(address, &observed, sizeof(observed));
-        if (R_SUCCEEDED(rc) && observed != object)
-            rc = UnexpectedState;
-    }
-    const Result restore = channel.restore();
-    if (R_FAILED(restore)) return restore;
-    if (R_SUCCEEDED(rc)) published_donor_object_ = object;
-    return rc;
 }
 
 HenGameStatus GameArm::status() const {
@@ -402,9 +301,8 @@ void GameArm::step() {
 Result GameArm::openPackage() {
     if (!memory_) {
         trace_.write(GameTracePoint_WorkerEntered);
-        if (!serviceIsActive(pmdmntGetServiceSession())) {
-            serviceCreate(pmdmntGetServiceSession(), monitor_);
-        }
+        Service* monitor = pmdmntGetServiceSession();
+        serviceCreate(monitor, monitor_);
         trace_.write(GameTracePoint_MonitorReady);
 
         memory_.emplace(memory_config_, reader_session_, filesystem_process_);
@@ -416,9 +314,6 @@ Result GameArm::openPackage() {
     }
 
     trace_.write(GameTracePoint_CycleEntered);
-    // A launch that never made its process must not leave the next launch
-    // of that game running nx-hbloader.
-    if (published_homebrew_program_) R_TRY(publishHomebrewProgram(0));
     status_.phase = HenGamePhase_OpeningPackage;
     status_.result = 0;
     status_.mounts = 0;
@@ -429,6 +324,8 @@ Result GameArm::openPackage() {
     active_title_ = 0;
     active_storage_ = 0;
     capture_pending_ = false;
+    wait_process_tick_ = 0;
+    observing_ = false;
     gate_failure_step_ = 0;
     step_started_ = false;
     before_step_count_ = 0;
@@ -451,26 +348,29 @@ Result GameArm::openPackage() {
     }
     state_ = State::WaitForInput;
     status_.phase = HenGamePhase_WaitingForGame;
+    // Re-read the redirect config every arm cycle, so the manager
+    // homebrew's changes apply to the next armed launch without
+    // restarting HEN. A failed load keeps the previous table.
+    redirects_.load(filesystem_root_);
+    arm_redirect_ = false;
     return 0;
 }
 
-/// Only PM's answer that there is no application counts as none.
-bool GameArm::applicationRunning() const {
-    u64 process_id = 0;
-    return pmdmntGetApplicationProcessId(&process_id) != ProcessNotFound;
-}
-
-/// Parks Loader while the button is held and no application runs. The button
-/// must still be held when a game's first code mount arrives.
 Result GameArm::waitForInput() {
-    if (sampleOverrideButton() != InputChoice::Pressed || applicationRunning()) {
+    bool redirect_arm = false;
+    if (sampleArm(redirect_arm) != InputChoice::Pressed) {
         return 0;
     }
+    // R arms the hbmenu loader; L arms the title's redirect entry.
+    arm_redirect_ = redirect_arm;
+    char arm_record[16];
+    std::snprintf(arm_record, sizeof(arm_record), "arm=%s\n",
+                  redirect_arm ? "L" : "R");
+    logRecord(filesystem_root_, "/kaihen/redirect-arm.txt", arm_record);
 
     if (!policy_ready_) {
-        // The first R launch stays stock. PM identifies the running title,
+        // The first armed launch stays stock. PM identifies the running title,
         // then its live CodeFS supplies the signed policy for later launches.
-        // waitForProcess() gives up when the button is let go before that.
         capture_pending_ = true;
         capture_attempts_ = 0;
         capture_next_tick_ = 0;
@@ -489,8 +389,7 @@ Result GameArm::parkGate() {
     Result rc = gate_->park();
     trace_.write(GameTracePoint_GateParked, rc, gate_->diagnosticStep());
     if (R_FAILED(rc)) {
-        // Tried again while the button is held.
-        return restoreGate(rc, State::OpenPackage);
+        return restoreGate(rc);
     }
     status_.phase = HenGamePhase_WaitingForGame;
     state_ = State::WaitRequest;
@@ -499,31 +398,37 @@ Result GameArm::parkGate() {
 }
 
 Result GameArm::inspectGameRequest(const u8 request[ounce::LoaderRequestSize],
-                                   GameRequest& kind, u64& title, u8& storage) const {
-    kind = GameRequest::Other;
+                                   bool& game_mount, u64& title, u8& storage,
+                                   u8& attributes) const {
+    game_mount = false;
     title = 0;
     storage = 0;
+    attributes = 0;
     ounce::CodeMountRequest decoded;
     const Result rc = ounce::decodeCodeMountRequest(request, mount_config_.root_id, decoded);
     if (R_FAILED(rc)) {
         return UnexpectedState;
     }
     // Any application from any storage: the R selection decides which launch
-    // is armed, not the title.
+    // is armed, not the title. The id, storage and attributes are filled for
+    // every OpenCodeFileSystem request so a launch that does not qualify can
+    // still be recorded.
     const ounce::CodeMountArguments& arguments = decoded.arguments;
-    if (!decoded.open_code || !isApplicationProgram(arguments.program_id)) {
+    if (!decoded.open_code) {
         return 0;
     }
     title = arguments.program_id;
     storage = arguments.storage_id;
-    if (arguments.content_attributes == GameAttributes) {
-        kind = GameRequest::Game;
-    } else if ((title >> 56) == 0x01 &&
-               arguments.content_attributes == Switch1CodeAttributes) {
-        kind = GameRequest::Switch1Game;
-    } else {
-        kind = GameRequest::UnsupportedGame;
-    }
+    attributes = arguments.content_attributes;
+    // Probe state: any code mount with game attributes is armable. Live
+    // observation showed a digital compat launch presents its code mount
+    // under a program id in the system band (0400000000000837, attr 1,
+    // storage BuiltInSystem), outside the application range the cartridge
+    // path uses. Whether that id carries the game's code, and whether the
+    // two-mount pattern follows, is what this accepts so the records can
+    // answer. Unmatched requests still complete against their genuine
+    // object, so a launch this latches never stalls.
+    game_mount = attributes == GameAttributes;
     return 0;
 }
 
@@ -538,7 +443,12 @@ Result GameArm::initializeInput() {
         R_TRY(hidActivateNpadWithRevision(NativeNpadRevision));
         const u32 styles = HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt;
         R_TRY(hidSetSupportedNpadStyleSet(styles));
-        return hidSetSupportedNpadIdType(InputIds, sizeof(InputIds) / sizeof(InputIds[0]));
+        const HidNpadIdType ids[] = {
+            HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+            HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+            HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+        };
+        return hidSetSupportedNpadIdType(ids, sizeof(ids) / sizeof(ids[0]));
     };
     const Result rc = configure();
     if (R_FAILED(rc)) {
@@ -548,23 +458,12 @@ Result GameArm::initializeInput() {
     return rc;
 }
 
-/// Whether the last sample of a connected controller has the button. Unlike
-/// sampleOverrideButton() it does not wait, so a controller that posts its
-/// samples late still counts as holding it, and Loader is not kept waiting.
-bool GameArm::overrideButtonHeld() const {
-    for (HidNpadIdType id : InputIds) {
-        HidNpadSystemExtState state = {};
-        if (hidGetNpadStatesSystemExt(id, &state, 1) == 1 &&
-            (state.attributes & HidNpadAttribute_IsConnected) &&
-            (state.buttons & override_button_)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-GameArm::InputChoice GameArm::sampleOverrideButton() {
-    const auto& ids = InputIds;
+GameArm::InputChoice GameArm::sampleArm(bool& redirect_arm) {
+    constexpr HidNpadIdType ids[] = {
+        HidNpadIdType_No1, HidNpadIdType_No2, HidNpadIdType_No3,
+        HidNpadIdType_No4, HidNpadIdType_No5, HidNpadIdType_No6,
+        HidNpadIdType_No7, HidNpadIdType_No8, HidNpadIdType_Handheld,
+    };
     u64 previous[sizeof(ids) / sizeof(ids[0])] = {};
     bool baseline_valid[sizeof(ids) / sizeof(ids[0])] = {};
     for (size_t index = 0; index < sizeof(ids) / sizeof(ids[0]); index++) {
@@ -595,8 +494,10 @@ GameArm::InputChoice GameArm::sampleOverrideButton() {
             continue;
         }
         fresh = true;
-        if (state.buttons & override_button_) {
+        if (state.buttons & (HidNpadButton_R | HidNpadButton_L)) {
             trace_.write(GameTracePoint_InputSample, 0, static_cast<u32>(index + 1));
+            // When both are held, R wins and keeps the hbmenu meaning.
+            redirect_arm = (state.buttons & HidNpadButton_R) == 0;
             return InputChoice::Pressed;
         }
     }
@@ -609,16 +510,20 @@ GameArm::InputChoice GameArm::sampleOverrideButton() {
 
 Result GameArm::receiveGameMount() {
     Result rc = 0;
+    if (observing_ && armGetSystemTick() > observe_deadline_) {
+        // The observation window closed: every request in the train was
+        // completed against its genuine object; restore and follow the
+        // launched process normally.
+        observing_ = false;
+        logRecord(filesystem_root_, "/kaihen/redirect-last.txt", "observe end\n");
+        trace_.write(GameTracePoint_ObserveEnd);
+        return restoreGate(0, State::WaitProcess);
+    }
     if (!step_started_) {
         bool ready = false;
         rc = gate_->pending(ready);
         if (R_FAILED(rc)) return restoreGate(rc);
-        if (!ready) {
-            const bool give_up = status_.mounts == 0
-                                     ? !overrideButtonHeld()
-                                     : armGetSystemTick() >= second_mount_deadline_;
-            return give_up ? restoreGate(0, State::OpenPackage) : 0;
-        }
+        if (!ready) return 0;
         trace_.write(GameTracePoint_RequestReady, 0, status_.mounts);
 
         rc = mount_->snapshot(before_step_, before_step_count_);
@@ -658,31 +563,36 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 1 && !containsEntry(after, after_count, first_.address)) {
         first_closed_ = true;
     }
-    GameRequest kind = GameRequest::Other;
+    bool matching = false;
     u64 title = 0;
     u8 storage = 0;
-    rc = inspectGameRequest(request_, kind, title, storage);
-    trace_.write(GameTracePoint_RequestInspected, rc, static_cast<u32>(kind));
+    u8 attributes = 0;
+    rc = inspectGameRequest(request_, matching, title, storage, attributes);
+    trace_.write(GameTracePoint_RequestInspected, rc, matching ? 1 : 0);
     if (R_FAILED(rc)) {
         return restoreGate(rc);
     }
-    if (kind != GameRequest::Other && status_.mounts == 0 && !overrideButtonHeld()) {
-        // Let go before the game started: it starts as it would without R.
-        return restoreGate(0, State::OpenPackage);
+    if (observing_) {
+        // Observation: the request above already completed against its
+        // genuine object. Record it in the train and keep stepping; nothing
+        // is ever swapped in this mode.
+        char line[64];
+        std::snprintf(line, sizeof(line), "req title=%016llx attr=%u storage=%u\n",
+                      static_cast<unsigned long long>(title), attributes, storage);
+        appendTrain(line);
+        logRecord(filesystem_root_, "/kaihen/redirect-train.txt", trainBuffer());
+        return 0;
     }
-    if ((kind == GameRequest::UnsupportedGame ||
-         kind == GameRequest::Switch1Game) && status_.mounts == 0) {
-        // While the gate is parked, each of Loader's FS requests waits for
-        // this loop, so release it. A Switch 1 game first has LayeredFS
-        // serve nx-hbloader as its rtld; without LayeredFS, or for any other
-        // game R cannot replace, the game starts as it would without R.
-        active_title_ = title;
-        active_storage_ = storage;
-        // A failure leaves the game to start normally.
-        if (kind == GameRequest::Switch1Game) publishHomebrewProgram(title);
-        return restoreGate(0, State::WaitProcess);
-    }
-    if (kind != GameRequest::Game) {
+    if (!matching) {
+        // A CodeFS request that did not qualify as a game mount is still
+        // recorded: the live id, attributes and storage spell out why, so a
+        // title the range or attribute check rejects is visible.
+        if (title) {
+            char seen[64];
+            std::snprintf(seen, sizeof(seen), "seen title=%016llx attr=%u storage=%u\n",
+                          static_cast<unsigned long long>(title), attributes, storage);
+            logRecord(filesystem_root_, "/kaihen/redirect-last.txt", seen);
+        }
         return 0;
     }
     if (status_.mounts == 0) {
@@ -699,7 +609,13 @@ Result GameArm::receiveGameMount() {
     if (status_.mounts == 0) {
         first_ = added;
         status_.mounts = 1;
-        second_mount_deadline_ = armGetSystemTick() + armNsToTicks(SecondMountWaitNs);
+        // The first qualifying CodeFS mount is latched here; a launch that
+        // never produces a second one is distinguishable from a launch that
+        // produced none at all.
+        char first[64];
+        std::snprintf(first, sizeof(first), "first title=%016llx storage=%u\n",
+                      static_cast<unsigned long long>(title), storage);
+        logRecord(filesystem_root_, "/kaihen/redirect-last.txt", first);
         return 0;
     }
     if (status_.mounts != 1 || !first_closed_ || added.object == first_.object) {
@@ -708,19 +624,42 @@ Result GameArm::receiveGameMount() {
 
     code_ = added;
     status_.mounts = 2;
-    // Opening a game without R never parks Loader. Once R is held at the
-    // first CodeFS mount, the selection stays latched through the second.
+    // Opening a game without R never parks Loader. Once R arms a request,
+    // the selection stays latched through both CodeFS mounts.
     package_.emplace(*memory_, filesystem_root_);
-    rc = package_->open(GamePackagePath, current_mount_);
-    trace_.write(GameTracePoint_PackageOpened, rc);
+    char redirect_path[FS_MAX_PATH];
+    const bool redirected =
+        arm_redirect_ && redirects_.lookup(active_title_, redirect_path,
+                                          sizeof(redirect_path));
+    if (arm_redirect_ && !redirected) {
+        // L armed a launch whose title has no entry: observe it. The two
+        // mounts above completed against their genuine objects; the gate
+        // stays parked and every further request is completed genuinely and
+        // recorded, so the launch's full mount train is visible. The window
+        // closes by deadline or process exit.
+        char record[64];
+        std::snprintf(record, sizeof(record), "observe title=%016llx storage=%u\n",
+                      static_cast<unsigned long long>(active_title_), active_storage_);
+        logRecord(filesystem_root_, "/kaihen/redirect-last.txt", record);
+        observing_ = true;
+        observe_deadline_ = armGetSystemTick() + armNsToTicks(ObserveWindowNs);
+        trace_.write(GameTracePoint_ObserveStart, 0, status_.mounts);
+        return 0;
+    }
+    rc = package_->open(redirected ? redirect_path : GamePackagePath, current_mount_,
+                        attributes);
+    // The trace value names the served package: 0 the hbmenu loader, 1 the
+    // title's redirected dump image.
+    trace_.write(GameTracePoint_PackageOpened, rc, redirected ? 1 : 0);
+    char decision[FS_MAX_PATH + 64];
+    std::snprintf(decision, sizeof(decision), "%s title=%016llx rc=%08x path=%s\n",
+                  redirected ? "redirect" : "hbmenu",
+                  static_cast<unsigned long long>(active_title_), rc,
+                  redirected ? redirect_path : GamePackagePath);
+    logRecord(filesystem_root_, "/kaihen/redirect-last.txt", decision);
     if (R_FAILED(rc)) {
         // No CodeFS exchange was attempted. Once Loader's original wait is
         // restored, the pending title can continue on its stock CodeFS.
-        return restoreGate(rc, State::WaitProcess);
-    }
-    rc = publishCodeFsDonor(current_mount_.donor_object);
-    if (R_FAILED(rc)) {
-        // No exchange has occurred. Leave the native CodeFS path intact.
         return restoreGate(rc, State::WaitProcess);
     }
     rc = mount_->exchange(code_);
@@ -732,9 +671,23 @@ Result GameArm::waitForProcess() {
     Result rc = active_title_ ? pmdmntGetProcessId(&pid, active_title_)
                               : pmdmntGetApplicationProcessId(&pid);
     if (rc == ProcessNotFound) {
-        if (capture_pending_ && !overrideButtonHeld()) state_ = State::OpenPackage;
+        // A swapped launch whose process never starts ("Couldn't start
+        // software") never reports an exit either, so polling would hold
+        // this cycle forever and every later R or L press would be ignored.
+        // After a generous budget, reset to a fresh cycle; the gate was
+        // already restored when the exchange completed.
+        if (!wait_process_tick_) {
+            wait_process_tick_ = armGetSystemTick();
+        } else if (armGetSystemTick() - wait_process_tick_ >
+                   armNsToTicks(LaunchTimeoutNs)) {
+            trace_.write(GameTracePoint_LaunchTimeout);
+            wait_process_tick_ = 0;
+            status_.phase = HenGamePhase_WaitingForGame;
+            state_ = State::OpenPackage;
+        }
         return 0;
     }
+    wait_process_tick_ = 0;
     if (R_FAILED(rc) || !pid) {
         return R_FAILED(rc) ? rc : UnexpectedState;
     }
@@ -753,8 +706,6 @@ Result GameArm::waitForProcess() {
         active_title_ = title;
     }
     status_.process_id = pid;
-    // Loader has made the process: its code mounts are done.
-    if (published_homebrew_program_) R_TRY(publishHomebrewProgram(0));
     if (capture_pending_) {
         state_ = State::CapturePolicy;
         return 0;
@@ -833,10 +784,7 @@ Result GameArm::pollProcessExit() {
         R_TRY(final_mount.snapshot(entries, count));
         if (containsEntry(entries, count, code_.address)) return 0;
     }
-    if (package_) {
-        package_->close();
-        R_TRY(publishCodeFsDonor(0));
-    }
+    if (package_) package_->close();
     package_.reset();
     mount_.reset();
     gate_.reset();

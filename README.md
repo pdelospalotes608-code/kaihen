@@ -1,15 +1,13 @@
-# kaiHEN (改変)
+# kaiHEN改変
 
-kaiHEN (改変) is a homebrew environment and minimal "custom firmware" for Switch 2.
+kaiHEN改変 is a homebrew environment and minimal custom firmware for Switch 2.
 
 ## Warning
 
-kaiHEN is still a work in progress, and might have bugs.
+It's still a work in progress, and might have bugs.
 
-kaiHEN allows full access to the system, including the system NAND. A malicious
-homebrew might write to the NAND and brick your console forever, so be warned.
-
-There are also various fake kaiHEN downloads going around, so please be careful!
+We allow full access to the system, including the system NAND. A malicious
+homebrew might write to your Switch 2 and brick it forever, so be warned.
 
 ## Components
 
@@ -21,10 +19,6 @@ There are also various fake kaiHEN downloads going around, so please be careful!
 - `hen/`: HEN service. It starts the homebrew loader when a
   native game is opened with R held, gives each program its own session on
   an SM proxy, and serves the homebrew interface. See `hen/README.md`.
-- `layeredfs/`: game mods from the SD card. HEN installs it into the FS
-  process when it starts. See `layeredfs/README.md`.
-- `attach/`: a small module that LayeredFS adds to Switch 2 games, so that
-  plugins can reach the running game. See `attach/README.md`.
 - `libkaihen/`: kaiHEN's homebrew API, with added JIT support.
 - `common/`: code and protocol definitions.
 
@@ -32,14 +26,27 @@ There are also various fake kaiHEN downloads going around, so please be careful!
 
 HEN is started from various acquisition tools available for Switch 2. Run a
 native game by holding R. The second launch and onwards will launch into
-hbmenu. `sdmc:/kaihen/config/kaihen.ini` can change the button and turn
-mods off; see [`hen/README.md`](hen/README.md#configuration). Holding R on a 64-bit Switch 1 game, or on a Switch 2 Edition that
-runs as one, opens hbmenu too, while LayeredFS is on.
+hbmenu.
 
-## Mods
+## Settings and notifications
 
-kaiHEN loads game mods from the SD card, in a layout like Atmosphère's
-LayeredFS. See [`layeredfs/README.md`](layeredfs/README.md).
+The release also contains `programs/hen-settings.nro`, a small settings screen
+launched from hbmenu. It stores its settings in `/kaihen/hen-settings.json` and
+has a test action for HEN's new notification command.
+
+The release also contains `programs/redirect-manager.nro`, which enables
+L-held launch redirects for installed titles: `/kaihen/redirects.cfg` names
+a packed dumped ExeFS per title (packed on the console from a dump in
+`/backups/<name>`), and HEN serves it as the launched title's code while
+the installed title's own policy still authorizes the process. Holding R
+keeps opening hbmenu.
+See `docs/GOAL-redirects.md`.
+
+`HenHomebrewCommand_SendNotification` (libkaihen protocol 7) posts a
+`HenNotification` to the home menu's `ovln` queue. The queue selects a fixed,
+localized system message by operation number; it has no free-text operation.
+HEN obtains `ovln:snd` through the retained FS SM session, because HEN's own
+migration policy does not list it.
 
 ## Developing homebrew
 
@@ -70,24 +77,18 @@ With Docker (or Podman), in the devkit's image.
 docker build --output out .
 ```
 
-writes `out/ro/main`, `out/hen/main`, `out/attach/subsdk`,
-`out/bootstrap.bin` and `out/libkaihen/`.
+writes `out/ro/main`, `out/hen/main`, `out/bootstrap.bin` and
+`out/libkaihen/`.
 
 ```sh
 docker build --build-arg RELEASE=1 --output out .
 ```
 
-writes the release, `out/kaiHEN.zip`. Its `sdcard/` folder is the SD card:
-nx-hbmenu (`sdcard/hbmenu.nro`), RO, kaiHEN and nx-hbloader
-(`sdcard/kaihen/bin/ro/main`, `sdcard/kaihen/bin/hen/main`,
-`sdcard/kaihen/bin/game/main`), the attach module
-(`sdcard/kaihen/bin/attach/subsdk`), OunceShell
-(`sdcard/switch/ounceshell/ounceshell.nro`, a file manager with an FTP server), and the
-shared libraries of dynamically linked programs from the devkit's packages
-(`sdcard/kaihen/lib/`), all built at the commits that the Dockerfile names.
-The acquisition tool also reads RO from there during startup. It reads
-`bootstrap.bin` itself, and that file does not go on the SD card. `licenses/` has the licenses of
-everything in the zip.
+writes the release, `out/kaiHEN.zip`: these binaries with nx-hbloader
+(`game/main`), nx-hbmenu (`hbmenu.nro`) and OunceShell
+(`programs/ounceshell.nro`, a file manager with an FTP server),
+built at the commits that the Dockerfile names, and the licenses of
+everything in it (`licenses/`).
 
 The host tests, `sh hen/test.sh` and `sh ro/test.sh`,
 build with the host compiler and read libounce's headers from
@@ -111,8 +112,7 @@ Exemptions:
 Contributions to kaiHEN are accepted under these terms: GPL-2.0-only with
 this exemption, or the permissive license of the part they change.
 
-A special thanks goes to these people (in not particular order)
-- Malev, for implementing Hot Reload, making all our lives easier
-- kurumuz, for creating and mantaining this project originally
-- All kaiHEN private beta testers.
+Thanks to
+
+- All kaiHEN改変 private beta testers.
 - r/switch2hacks discord for a place to do and share research.

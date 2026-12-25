@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
 #include <atomic>
@@ -53,15 +38,15 @@ class SmProxy {
     /// Sets the master session. HEN keeps ownership of it.
     void setMaster(Handle master);
 
+    /// Looks a service up on the master session. HEN uses it for its own
+    /// clients; programs use proxy sessions. The caller owns *out_handle.
+    Result openService(const char* name, Handle* out_handle);
+
     /// Creates a proxy session and the thread that serves it. *out_client is
     /// the client end, which the caller gives to the program (and closes).
     /// There is no fixed number of sessions: it fails only when HEN cannot
     /// allocate the session or create its thread.
     Result openSession(Handle* out_client);
-
-    /// Opens one named service for HEN's own setup through the retained FS
-    /// master. The caller owns the returned session handle.
-    Result openService(const char* name, Handle* out_handle);
 
   private:
     static constexpr size_t ThreadStackSize = 0x4000;

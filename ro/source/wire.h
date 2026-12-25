@@ -1,29 +1,9 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 // RO's ldr:ro server side: request parsing and replies, on libounce-nx's
 // HIPC and CMIF types.
 #pragma once
 
 #include <switch/types.h>
-extern "C" {
-#include <switch/kernel/svc.h>
-#include <switch/sf/hipc.h>
-#include <switch/sf/cmif.h>
-}
 
 #include "../../libkaihen/include/kaihen/protocol.h"
 
@@ -44,10 +24,13 @@ enum RoCmd : u32 {
     RoCmd_MapJitAlias = KaihenRoCommand_MapJitAlias,
     RoCmd_PublishJitAlias = KaihenRoCommand_PublishJitAlias,
     RoCmd_PublishJitRanges = KaihenRoCommand_PublishJitRanges,
-    RoCmd_ReleaseNros = KaihenRoCommand_ReleaseNros,
-    RoCmd_MapJitImage = KaihenRoCommand_MapJitImage,
-    RoCmd_WriteCode = KaihenRoCommand_WriteCode,
-    RoCmd_AttachProcess = KaihenRoCommand_AttachProcess,
+    // The FS process commands (libkaihen/include/kaihen/protocol.h): RO
+    // uses the FS process handle the bootstrap adopted, so the client sends
+    // no handle, only the FS process ID for the match check.
+    RoCmd_FsQuery = KaihenRoCommand_FsQuery,
+    RoCmd_FsRead = KaihenRoCommand_FsRead,
+    RoCmd_FsPatch = KaihenRoCommand_FsPatch,
+    RoCmd_FsStatus = KaihenRoCommand_FsStatus,
 };
 
 /// A decoded ldr:ro request.
@@ -55,21 +38,14 @@ struct RoRequest {
     u32 cmd_id;
     u32 token;          ///< CMIF context token.
     u64 pid;            ///< Sender PID, inserted by the kernel.
-    Handle process;     ///< Copied handle for Initialize, AttachProcess or ProvisionHenControl, else 0.
+    Handle process;     ///< Copied handle for Initialize or ProvisionHenControl, else 0.
     u64 args[4];        ///< Arguments after the PID placeholder.
-    const void* input;  ///< Byte buffer of PublishJitAlias, PublishJitRanges and WriteCode, else null.
+    const void* input;  ///< Send buffer of PublishJitAlias, first buffer of PublishJitRanges and FsPatch, else null.
     u64 input_size;
-    const void* ranges; ///< Range buffer of PublishJitRanges, MapJitImage and WriteCode, else null.
+    const void* ranges; ///< Second send buffer of PublishJitRanges and FsPatch, else null.
     u64 ranges_size;
-};
-
-/// The outcome of roParseRequest.
-enum class RoParse {
-    Accepted,
-    /// A well-formed request for a command ID that RO does not have.
-    UnknownCommand,
-    /// Any other request RO cannot decode.
-    Rejected,
+    void* recv;         ///< Receive buffer of FsRead, else null.
+    u64 recv_size;
 };
 
 /**
@@ -78,9 +54,9 @@ enum class RoParse {
  *        count and payload size. libnx's ldrRo* (type 4, version 0) and the
  *        SDK's (type 6, version 1) both decode.
  * @param[in] base IPC message buffer (0x100 bytes).
- * @return Whether the request was accepted, and if not, why.
+ * @return Whether the request was accepted.
  */
-RoParse roParseRequest(const void* base, RoRequest* out);
+bool roParseRequest(const void* base, RoRequest* out);
 
 /**
  * @brief Answers CMIF Control QueryPointerBufferSize (command 3), which
@@ -98,13 +74,8 @@ void roWriteHandleReply(void* base, Result rc, Handle handle);
 /// Writes the MapJitAlias reply: RO's view of the mapping on success.
 void roWriteJitAliasReply(void* base, Result rc, const KaihenJitAliasInfo* info);
 
-// Requests on ro:dmnt: plain CMIF Requests without a PID.
+/// Writes a reply with @p data_size bytes of raw output data on success.
+void roWriteDataReply(void* base, Result rc, const void* data, u32 data_size);
 
-/// The CMIF header of @p request, or null when the raw data leaves the
-/// message buffer or cannot hold the header and @p payload_size bytes.
-const CmifInHeader* roGetRequestHeader(void* base, const HipcParsedRequest& request, size_t payload_size);
-
-/// True for a Request without a PID or descriptors other than the given
-/// copied handles and buffers.
-bool roHasRequestShape(const HipcParsedRequest& request, u32 copy_handles, u32 send_buffers,
-                       u32 recv_buffers);
+/// Writes a reply with raw output data whatever @p rc is.
+void roWriteDataReplyAlways(void* base, Result rc, const void* data, u32 data_size);

@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 //
 // NRO mapping. RO maps the client's heap pages that hold the image (and its
 // BSS) as code at a free address of the client's process, reads the header
@@ -25,7 +10,6 @@
 // within each alignment, tries 2 MiB, 64 KiB and then 4 KiB alignment, and
 // gives up after 64 mapping attempts.
 #include "image.h"
-#include "ips_patches.hpp"
 #include "session.h"
 
 #include <cstring>
@@ -48,6 +32,9 @@ constexpr u64 SearchAlignments[] = {0x200000, 0x10000, 0x1000};
 /// The number of mapping attempts, over all alignments, before
 /// RoResult_OutOfAddressSpace.
 constexpr u32 MaxMapAttempts = 64;
+
+/// The number of memory blocks that one address search queries.
+constexpr u32 MaxSearchBlocks = 256;
 
 /// The regions that the address search skips, as svcGetInfo types of their
 /// address and size. The last two are queried by stock RO; what they hold is
@@ -183,10 +170,6 @@ bool findInFreeBlock(const AddressSpace& space, const MemoryInfo& block, u64 at,
  *        @p after, with @p guard free bytes on each side, outside the
  *        reserved regions, and with the same offset as @p source within
  *        @p alignment.
- *
- * The search queries each block from the start to the end of the address
- * space, however many the process has: a client with many images mapped has
- * several blocks for each one.
  * @return The address, or 0 when none was found.
  */
 u64 findFreeAddress(Handle process, u64 size, u64 source, u64 alignment, u64 guard, u64 after) {
@@ -198,7 +181,7 @@ u64 findFreeAddress(Handle process, u64 size, u64 source, u64 alignment, u64 gua
     if (!at)
         at = PageSize;
 
-    while (at < space.end) {
+    for (u32 blocks = 0; blocks < MaxSearchBlocks && at < space.end; blocks++) {
         MemoryInfo block = {};
         if (R_FAILED(queryMemory(process, at, &block)) || !block.size ||
             block.addr > UINT64_MAX - block.size || block.addr + block.size <= at)
@@ -463,12 +446,6 @@ Result inspectMappedImage(Handle process, u64 destination, const RoImageRequest&
     if (isLoadedElsewhere(out_layout->module_id, record, existing, existing_count))
         return RoResult_AlreadyLoaded;
     std::memcpy(record->module_id, out_layout->module_id, sizeof(record->module_id));
-
-    // The process is still suspended and RO's temporary alias is writable.
-    // Patch the validated image before cache publication and RX permissions.
-    rc = roApplyNroPatches(out_layout->module_id,
-                           static_cast<u8*>(view), request.size);
-    if (R_FAILED(rc)) return rc;
 
     armDCacheClean(view, request.size);
     armICacheInvalidate(view, request.size);

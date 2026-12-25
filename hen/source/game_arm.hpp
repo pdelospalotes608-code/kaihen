@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <optional>
 #include <switch.h>
@@ -22,6 +7,7 @@
 #include "../../common/package.hpp"
 #include "../../common/loader_gate.hpp"
 #include "game_trace.hpp"
+#include "redirects.hpp"
 
 using GameMemory = ounce::RetainedMemory<ounce::MemoryWriter::RoProcess>;
 using GameGate = ounce::LoaderGate<ounce::MemoryWriter::RoProcess>;
@@ -45,57 +31,14 @@ class GameArm {
     /// the system Loader's object, so a client's SetCurrentProcess on any of
     /// them would rebind it; libounce does not send it on the override.
     Handle loaderRoot() const { return loader_root_; }
+    /// The FS process handle retained from the bootstrap's game-arm handles.
+    /// HEN lends it only to the named theme plugin.
+    Handle borrowFilesystemProcess() const { return filesystem_process_; }
     Result start(Handle filesystem_root, Handle bootstrap_process);
-    /// [hbloader] override_key of kaiHEN's configuration: the HidNpadButton
-    /// that, held at a game's launch, opens hbmenu.
-    void setOverrideButton(u64 button) { override_button_ = button; }
-    /// The FS-owned table is published only after the built-in resident and
-    /// its CodeFS hooks are installed. Zero means LayeredFS is not active.
-    Result setLayeredFsBindingTable(u64 address);
-    bool canInstallLayeredFs() const;
-    Handle filesystemProcessHandle() const;
-    u64 filesystemDomainTable() const;
-    const ounce::RetainedMemoryConfig& memoryChannel() const;
-    /// Gives a new HEN copies of everything the bootstrap gave this one, and
-    /// starts its game arming.
-    Result handOver(Service* hen) const;
-    /// True when the Loader gate is free for PluginLauncher: game arming has
-    /// not parked it, and is not recovering it or following a launch. That
-    /// includes the time that hbmenu or a game runs.
-    bool gateIsFree() const;
-    /// Closes the package that the running program was started from, before
-    /// a HEN reload. False while Loader still has it open.
-    bool releasePackage();
-    /// True while game arming holds Loader's requests. A launch that waits
-    /// for Loader then keeps PM from answering, so the main loop, which has
-    /// to let Loader go on, must not ask PM anything.
-    bool holdsLoader() const;
-    /// What PluginLauncher borrows to launch a plugin as HEN launches games.
-    const ounce::LoaderGateConfig& gateConfig() const { return gate_config_; }
-    const ounce::DomainMountConfig& mountConfig() const { return mount_config_; }
-    Handle readerSession() const { return reader_session_; }
-    /// Takes a session with a new RO, before game arming has used the old.
-    Result replaceReaderSession(Handle session);
-    bool started() const { return started_; }
     void step();
     HenGameStatus status() const;
 
   private:
-    /// What a request on the parked Loader session is.
-    enum class GameRequest : u32 {
-        /// Not a game's code mount: another command, or a system program's.
-        Other = 0,
-        /// A game's code mount, which R replaces with nx-hbloader.
-        Game = 1,
-        /// A game's code mount whose content attributes HEN does not
-        /// handle. HEN releases Loader so that the game starts natively.
-        UnsupportedGame = 2,
-        /// A Switch 1 game's code mount (01 ID, no content attributes).
-        /// HEN has LayeredFS serve nx-hbloader as the game's rtld, then
-        /// releases Loader.
-        Switch1Game = 3,
-    };
-
     enum class InputChoice {
         Unknown,
         Released,
@@ -117,21 +60,17 @@ class GameArm {
 
     Result openPackage();
     Result waitForInput();
-    bool applicationRunning() const;
-    bool overrideButtonHeld() const;
     Result parkGate();
     Result receiveGameMount();
     Result waitForProcess();
     Result capturePolicy();
     Result pollProcessExit();
-    Result publishCodeFsDonor(u64 object);
-    Result publishHomebrewProgram(u64 program_id);
     Result restoreGate(Result result, State on_success = State::WaitProcess);
     void resumeAfterRestore(State target);
-    Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], GameRequest& kind,
-                              u64& title, u8& storage) const;
+    Result inspectGameRequest(const u8 request[ounce::LoaderRequestSize], bool& game_mount,
+                              u64& title, u8& storage, u8& attributes) const;
     Result initializeInput();
-    InputChoice sampleOverrideButton();
+    InputChoice sampleArm(bool& redirect_arm);
     void fault(Result result);
 
     HenGameConfig configuration_ = {};
@@ -144,10 +83,8 @@ class GameArm {
     Handle filesystem_notifier_ = INVALID_HANDLE;
     Handle filesystem_root_ = INVALID_HANDLE;
     Handle loader_root_ = INVALID_HANDLE;
-    u64 layeredfs_binding_table_ = 0;
-    u64 published_donor_object_ = 0;
-    u64 published_homebrew_program_ = 0;
     ounce::DomainMountConfig current_mount_ = {};
+    RedirectTable redirects_;
     std::optional<GameMemory> memory_;
     std::optional<GamePackage> package_;
     std::optional<GameGate> gate_;
@@ -162,10 +99,9 @@ class GameArm {
     GameTrace trace_ = {};
     State state_ = State::Inactive;
     bool first_closed_ = false;
-    u64 second_mount_deadline_ = 0;
     bool input_ready_ = false;
-    u64 override_button_ = HidNpadButton_R;
     u64 active_title_ = 0;
+    bool arm_redirect_ = false;
     u8 active_storage_ = 0;
     bool configured_ = false;
     bool bootstrap_restore_pending_ = false;
@@ -175,6 +111,9 @@ class GameArm {
     bool started_ = false;
     bool policy_ready_ = false;
     bool capture_pending_ = false;
+    u64 wait_process_tick_ = 0;
+    bool observing_ = false;
+    u64 observe_deadline_ = 0;
     u32 capture_attempts_ = 0;
     u64 capture_next_tick_ = 0;
     Result recovery_primary_result_ = 0;

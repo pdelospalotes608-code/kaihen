@@ -1,19 +1,4 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 // RO's ldr:ro client contexts: NRR records, NRO loading, the JIT commands
 // and the homebrew session courier.
 extern "C" {
@@ -21,12 +6,11 @@ extern "C" {
 #include <switch/kernel/virtmem.h>
 #include <switch/arm/cache.h>
 }
-#include <cstdlib>
 #include <cstring>
 #include "switch/sf/hipc.h"
 #include "switch/sf/cmif.h"
-#include "code_write.h"
 #include "control.h"
+#include "fs_memory.h"
 #include "session.h"
 
 namespace {
@@ -34,9 +18,6 @@ namespace {
 constexpr u64 PageMask = 0xfff;
 
 RoDiagnostics g_ro_diagnostics = {};
-
-/// The JIT mappings of every client context.
-RoJitMapping g_jit[RoMaxJit] = {};
 
 /// What a command returns besides its result. Each part is sent only when
 /// the command succeeds.
@@ -46,6 +27,12 @@ struct CommandReply {
     Handle handle = INVALID_HANDLE; ///< Copied to the client; RO closes its own reference after sending.
     KaihenJitAliasInfo alias = {};
     bool has_alias = false;
+    /// Raw output data of the FS commands. The largest reply is
+    /// RoProcessPatchResult, sent whatever the result is.
+    bool has_data = false;
+    bool data_always = false;
+    u32 data_size = 0;
+    u8 data[sizeof(RoProcessPatchResult)] = {};
 };
 
 void recordRequest(const RoSession* session, void* base) {
@@ -88,34 +75,24 @@ bool isPageRange(u64 address, u64 size) {
 // Initialize and NRR/NRO
 //-----------------------------------------------------------------------------
 
-/// Whether a session other than @p index is the NRO context of @p pid.
-bool hasNroContext(const RoSession* sessions, u32 num_sessions, u32 index, u64 pid) {
-    for (u32 i = 0; i < num_sessions; i++) {
-        if (i != index && sessions[i].process_handle && !sessions[i].attached &&
-            sessions[i].process_id == pid)
-            return true;
-    }
-    return false;
-}
-
-/// Binds the session to the sender's process, whose handle the request
-/// copied. Initialize makes it the process's NRO context, of which a
-/// process has one, as with stock RO. AttachProcess only keeps the handle.
-Result bindProcess(RoSession* sessions, u32 num_sessions, u32 index, const RoRequest& request,
-                   bool attach) {
+/// Binds the client context to the sender's process. The copied handle must
+/// be the sender's, and no other context may hold that process.
+Result initialize(RoSession* sessions, u32 num_sessions, u32 index, const RoRequest& request) {
     RoSession* s = &sessions[index];
     u64 pid = 0;
     Result rc = svcGetProcessId(&pid, request.process);
     if (R_SUCCEEDED(rc) && pid != request.pid)
         rc = RoResult_BadRequest;
 
-    // A session bound again keeps its handle; the new copy is closed.
+    // A context initialized again keeps its handle; the new copy is closed.
     if (R_SUCCEEDED(rc) && s->process_handle) {
         svcCloseHandle(request.process);
-        return s->process_id == pid && s->attached == attach ? 0 : RoResult_BadRequest;
+        return s->process_id == pid ? 0 : RoResult_BadRequest;
     }
-    if (R_SUCCEEDED(rc) && !attach && hasNroContext(sessions, num_sessions, index, pid))
-        rc = RoResult_BadRequest;
+    for (u32 i = 0; R_SUCCEEDED(rc) && i < num_sessions; i++) {
+        if (i != index && sessions[i].process_handle && sessions[i].process_id == pid)
+            rc = RoResult_BadRequest;
+    }
     if (R_FAILED(rc)) {
         svcCloseHandle(request.process);
         return rc;
@@ -123,23 +100,7 @@ Result bindProcess(RoSession* sessions, u32 num_sessions, u32 index, const RoReq
 
     s->process_id = pid;
     s->process_handle = request.process;
-    s->attached = attach;
     return 0;
-}
-
-/// The commands of a process's NRO context, which an attached session
-/// cannot send.
-bool isNroCommand(u32 cmd_id) {
-    switch (cmd_id) {
-    case RoCmd_LoadNro:
-    case RoCmd_UnloadNro:
-    case RoCmd_LoadNrr:
-    case RoCmd_UnloadNrr:
-    case RoCmd_ReleaseNros:
-        return true;
-    default:
-        return false;
-    }
 }
 
 Result loadNrr(RoSession* s, u64 source, u64 size) {
@@ -172,65 +133,24 @@ Result unloadNrr(RoSession* s, u64 source) {
     return RoResult_NotRegistered;
 }
 
-/// Finds a free NRO record of the context. When all are in use, the array
-/// grows to twice its size. Returns nullptr when RO has no memory for that.
-RoLoadedImage* acquireNroRecord(RoSession* s) {
-    for (u32 i = 0; i < s->nro_capacity; i++) {
-        if (!s->nro[i].mapped)
-            return &s->nro[i];
-    }
-
-    constexpr u32 InitialCapacity = 8;
-    const u32 capacity = s->nro_capacity ? s->nro_capacity * 2 : InitialCapacity;
-    auto* grown = static_cast<RoLoadedImage*>(std::realloc(s->nro, capacity * sizeof(RoLoadedImage)));
-    if (!grown)
-        return nullptr;
-    std::memset(grown + s->nro_capacity, 0, (capacity - s->nro_capacity) * sizeof(RoLoadedImage));
-
-    RoLoadedImage* record = grown + s->nro_capacity;
-    s->nro = grown;
-    s->nro_capacity = capacity;
-    return record;
-}
-
 Result loadNro(RoSession* s, const RoRequest& request, CommandReply* reply) {
     const RoImageRequest image = {request.args[0], request.args[1], request.args[2], request.args[3]};
-    RoLoadedImage* record = acquireNroRecord(s);
-    if (!record)
-        return RoResult_TooManyNro;
-
-    const Result rc = roMapImage(s->process_handle, image, record, s->nro, s->nro_capacity, &reply->value);
-    reply->has_value = true;
-    return rc;
+    for (u32 i = 0; i < RoMaxNro; i++) {
+        if (s->nro[i].mapped)
+            continue;
+        const Result rc = roMapImage(s->process_handle, image, &s->nro[i], s->nro, RoMaxNro, &reply->value);
+        reply->has_value = true;
+        return rc;
+    }
+    return RoResult_TooManyNro;
 }
 
 Result unloadNro(RoSession* s, u64 base) {
-    for (u32 i = 0; i < s->nro_capacity; i++) {
+    for (u32 i = 0; i < RoMaxNro; i++) {
         if ((s->nro[i].mapped & RoImageState_Ready) && s->nro[i].base == base)
             return roUnmapImage(s->process_handle, &s->nro[i]);
     }
     return RoResult_NotLoaded;
-}
-
-/// Unloads all NROs of the context, and what a failed load left mapped. An
-/// image that cannot be unmapped stays recorded; the reply value counts the
-/// images removed, and the result is the last failure.
-Result releaseNros(RoSession* s, CommandReply* reply) {
-    Result last_failure = 0;
-    u64 count = 0;
-    for (u32 i = 0; i < s->nro_capacity; i++) {
-        RoLoadedImage& image = s->nro[i];
-        if (!image.mapped)
-            continue;
-        const Result rc = roUnmapImage(s->process_handle, &image);
-        if (R_SUCCEEDED(rc))
-            count++;
-        else
-            last_failure = rc;
-    }
-    reply->value = count;
-    reply->has_value = true;
-    return last_failure;
 }
 
 //-----------------------------------------------------------------------------
@@ -238,34 +158,19 @@ Result releaseNros(RoSession* s, CommandReply* reply) {
 //-----------------------------------------------------------------------------
 
 RoJitMapping* findJitMapping(RoSession* s, u64 destination, u64 size) {
-    for (RoJitMapping& entry : g_jit) {
-        if (entry.size && entry.owner == s && entry.destination == destination && entry.size == size)
+    for (RoJitMapping& entry : s->jit) {
+        if (entry.size && entry.destination == destination && entry.size == size)
             return &entry;
     }
     return nullptr;
 }
 
 RoJitMapping* findJitAlias(RoSession* s, u64 destination) {
-    for (RoJitMapping& entry : g_jit) {
-        if (entry.owner == s && entry.destination == destination && entry.alias)
+    for (RoJitMapping& entry : s->jit) {
+        if (entry.destination == destination && entry.alias)
             return &entry;
     }
     return nullptr;
-}
-
-/// A free entry for @p s, or null when the table is full or @p s already
-/// holds RoMaxJitPerClient entries.
-RoJitMapping* findFreeJitMapping(const RoSession* s) {
-    RoJitMapping* free_entry = nullptr;
-    u32 owned = 0;
-    for (RoJitMapping& entry : g_jit) {
-        if (!entry.size) {
-            if (!free_entry) free_entry = &entry;
-        } else if (entry.owner == s) {
-            owned++;
-        }
-    }
-    return owned < RoMaxJitPerClient ? free_entry : nullptr;
 }
 
 /// Maps the process's own pages at @p source to @p destination as RX code.
@@ -274,7 +179,13 @@ Result mapJitCode(RoSession* s, u64 destination, u64 source, u64 size) {
     if (!isPageRange(destination, size) || !isPageRange(source, size))
         return RoResult_BadRequest;
 
-    RoJitMapping* entry = findFreeJitMapping(s);
+    RoJitMapping* entry = nullptr;
+    for (RoJitMapping& candidate : s->jit) {
+        if (!candidate.size) {
+            entry = &candidate;
+            break;
+        }
+    }
     if (!entry)
         return RoResult_OutOfAddressSpace;
 
@@ -287,7 +198,7 @@ Result mapJitCode(RoSession* s, u64 destination, u64 source, u64 size) {
         return rc;
     }
 
-    *entry = RoJitMapping{s, destination, source, size, nullptr};
+    *entry = RoJitMapping{destination, source, size, nullptr};
     return 0;
 }
 
@@ -394,77 +305,7 @@ Result unmapJitEntry(RoSession* s, RoJitMapping* entry) {
     return rc;
 }
 
-bool isImagePermission(u32 permission) {
-    return permission == Perm_R || permission == Perm_Rw || permission == Perm_Rx;
-}
-
-/// Whether the ranges of an image are page-aligned, in ascending order
-/// within the image, and each has a permission that an image may use.
-bool checkImageRanges(const KaihenJitImageRange* ranges, u64 count, u64 size) {
-    u64 end = 0;
-    for (u64 i = 0; i < count; i++) {
-        const KaihenJitImageRange range = ranges[i];
-        if (!range.size || ((range.offset | range.size) & PageMask) || range.offset < end ||
-            range.offset > size || range.size > size - range.offset ||
-            !isImagePermission(range.permission))
-            return false;
-        end = range.offset + range.size;
-    }
-    return true;
-}
-
-/// Sets each range's permission, and R on the pages that no range covers.
-Result setImagePermissions(Handle process, u64 destination, u64 size,
-                           const KaihenJitImageRange* ranges, u64 count) {
-    u64 cursor = 0;
-    Result rc = 0;
-    for (u64 i = 0; R_SUCCEEDED(rc) && i < count; i++) {
-        const KaihenJitImageRange range = ranges[i];
-        if (range.offset > cursor)
-            rc = svcSetProcessMemoryPermission(process, destination + cursor, range.offset - cursor, Perm_R);
-        if (R_SUCCEEDED(rc))
-            rc = svcSetProcessMemoryPermission(process, destination + range.offset, range.size,
-                                               range.permission);
-        cursor = range.offset + range.size;
-    }
-    if (R_SUCCEEDED(rc) && size > cursor)
-        rc = svcSetProcessMemoryPermission(process, destination + cursor, size - cursor, Perm_R);
-    return rc;
-}
-
-/// Maps the process's own pages at @p source to @p destination as one image,
-/// with the permissions of the request's ranges, as roMapImage sets an NRO's
-/// segments. A failure unmaps the image; when that also fails, the entry
-/// keeps it for ReleaseJitCode.
-Result mapJitImage(RoSession* s, u64 destination, u64 source, u64 size, u64 count,
-                   const RoRequest& request) {
-    if (!isPageRange(destination, size) || !isPageRange(source, size) || !request.ranges || !count ||
-        count > request.ranges_size / sizeof(KaihenJitImageRange) ||
-        request.ranges_size != count * sizeof(KaihenJitImageRange))
-        return RoResult_BadRequest;
-    const auto* ranges = static_cast<const KaihenJitImageRange*>(request.ranges);
-    if (!checkImageRanges(ranges, count, size))
-        return RoResult_BadRequest;
-
-    RoJitMapping* entry = findFreeJitMapping(s);
-    if (!entry)
-        return RoResult_OutOfAddressSpace;
-
-    Result rc = svcMapProcessCodeMemory(s->process_handle, destination, source, size);
-    if (R_FAILED(rc))
-        return rc;
-    *entry = RoJitMapping{s, destination, source, size, nullptr};
-
-    rc = setImagePermissions(s->process_handle, destination, size, ranges, count);
-    if (R_FAILED(rc)) {
-        const Result unmap_rc = unmapJitEntry(s, entry);
-        return R_FAILED(unmap_rc) ? unmap_rc : rc;
-    }
-    return 0;
-}
-
-/// Unmaps a mapping that mapJitCode or mapJitImage made, so the request
-/// cannot unmap an NRO.
+/// Unmaps a mapping that mapJitCode made, so the request cannot unmap an NRO.
 Result unmapJitCode(RoSession* s, u64 destination, u64 source, u64 size) {
     RoJitMapping* entry = findJitMapping(s, destination, size);
     if (!entry || entry->source != source)
@@ -478,8 +319,8 @@ Result unmapJitCode(RoSession* s, u64 destination, u64 source, u64 size) {
 Result releaseJitCode(RoSession* s, CommandReply* reply) {
     Result last_failure = 0;
     u64 count = 0;
-    for (RoJitMapping& entry : g_jit) {
-        if (!entry.size || entry.owner != s)
+    for (RoJitMapping& entry : s->jit) {
+        if (!entry.size)
             continue;
         const Result rc = unmapJitEntry(s, &entry);
         if (R_SUCCEEDED(rc))
@@ -493,22 +334,55 @@ Result releaseJitCode(RoSession* s, CommandReply* reply) {
 }
 
 //-----------------------------------------------------------------------------
-// Code writes
-//-----------------------------------------------------------------------------
-
-Result writeCode(RoSession* s, u64 count, const RoRequest& request, CommandReply* reply) {
-    const RoCodeWriteRequest write = {request.ranges, request.ranges_size, request.input,
-                                      request.input_size, count};
-    const Result rc = roWriteProcessCode(s->process_handle, write, &reply->value);
-    reply->has_value = true;
-    return rc;
-}
-
-//-----------------------------------------------------------------------------
 // Dispatch
 //-----------------------------------------------------------------------------
 
 /// Runs a command of an initialized client context.
+/// The ldr:ro FS commands: RO uses the FS process handle the bootstrap
+/// adopted, and the client names that process by its ID only.
+Result fsStatusCommand(CommandReply* reply) {
+    KaihenFsStatus status = {};
+    const Result rc = roFsStatus(&status);
+    std::memcpy(reply->data, &status, sizeof(status));
+    reply->has_data = true;
+    reply->data_always = true;
+    reply->data_size = sizeof(status);
+    return rc;
+}
+
+Result fsQueryCommand(const RoRequest& request, CommandReply* reply) {
+    const RoProcessMemoryRequest args = {request.args[0], request.args[1], 0, 0};
+    RoProcessQueryResult result = {};
+    const Result rc = roFsQuery(args, &result);
+    if (R_SUCCEEDED(rc)) {
+        std::memcpy(reply->data, &result, sizeof(result));
+        reply->has_data = true;
+        reply->data_size = sizeof(result);
+    }
+    return rc;
+}
+
+Result fsReadCommand(const RoRequest& request) {
+    if (!request.recv)
+        return RoResult_BadRequest;
+    const RoProcessMemoryRequest args = {request.args[0], request.args[1], request.args[2],
+                                         request.args[3]};
+    return roFsRead(args, request.recv, request.recv_size);
+}
+
+Result fsPatchCommand(const RoRequest& request, CommandReply* reply) {
+    const RoProcessMemoryRequest args = {request.args[0], request.args[1], request.args[2],
+                                         request.args[3]};
+    RoProcessPatchResult result = {};
+    const Result rc = roFsPatch(args, request.input, request.input_size, request.ranges,
+                                request.ranges_size, &result);
+    std::memcpy(reply->data, &result, sizeof(result));
+    reply->has_data = true;
+    reply->data_always = true;
+    reply->data_size = sizeof(result);
+    return rc;
+}
+
 Result runClientCommand(RoSession* s, const RoRequest& request, CommandReply* reply) {
     const u64* args = request.args;
     switch (request.cmd_id) {
@@ -534,12 +408,14 @@ Result runClientCommand(RoSession* s, const RoRequest& request, CommandReply* re
         return publishJitAlias(s, args[0], args[1], args[2], request);
     case RoCmd_PublishJitRanges:
         return publishJitRanges(s, args[0], args[1], request);
-    case RoCmd_ReleaseNros:
-        return releaseNros(s, reply);
-    case RoCmd_MapJitImage:
-        return mapJitImage(s, args[0], args[1], args[2], args[3], request);
-    case RoCmd_WriteCode:
-        return writeCode(s, args[0], request, reply);
+    case RoCmd_FsStatus:
+        return fsStatusCommand(reply);
+    case RoCmd_FsQuery:
+        return fsQueryCommand(request, reply);
+    case RoCmd_FsRead:
+        return fsReadCommand(request);
+    case RoCmd_FsPatch:
+        return fsPatchCommand(request, reply);
     default:
         return RoResult_BadRequest;
     }
@@ -550,13 +426,11 @@ Result runCommand(RoSession* sessions, u32 num_sessions, u32 index, const RoRequ
     RoSession* s = &sessions[index];
     if (request.cmd_id == RoCmd_ProvisionHenControl) {
         reply->has_value = true;
-        return roControlAdopt(request.process, request.pid, &reply->value);
+        return roControlAdopt(request.process, &reply->value);
     }
-    if (request.cmd_id == RoCmd_Initialize || request.cmd_id == RoCmd_AttachProcess)
-        return bindProcess(sessions, num_sessions, index, request,
-                           request.cmd_id == RoCmd_AttachProcess);
-    if (!s->process_handle || s->process_id != request.pid ||
-        (s->attached && isNroCommand(request.cmd_id)))
+    if (request.cmd_id == RoCmd_Initialize)
+        return initialize(sessions, num_sessions, index, request);
+    if (!s->process_handle || s->process_id != request.pid)
         return RoResult_BadRequest;
     return runClientCommand(s, request, reply);
 }
@@ -564,6 +438,8 @@ Result runCommand(RoSession* sessions, u32 num_sessions, u32 index, const RoRequ
 void writeCommandReply(void* base, Result rc, const CommandReply& reply) {
     if (reply.handle != INVALID_HANDLE)
         roWriteHandleReply(base, rc, reply.handle);
+    else if (reply.has_data && (reply.data_always || R_SUCCEEDED(rc)))
+        roWriteDataReplyAlways(base, rc, reply.data, reply.data_size);
     else if (reply.has_alias)
         roWriteJitAliasReply(base, rc, &reply.alias);
     else
@@ -598,16 +474,15 @@ Result roSessionClose(RoSession* s) {
     // handle: it is closed below in every case. RO cannot remove a view that
     // failed without the handle; that view stays mapped in RO.
     Result last_failure = 0;
-    for (RoJitMapping& entry : g_jit) {
-        if (entry.owner != s || !entry.alias)
+    for (RoJitMapping& entry : s->jit) {
+        if (!entry.alias)
             continue;
         const Result rc = svcUnmapProcessMemory(entry.alias, s->process_handle, entry.destination, entry.size);
         if (R_FAILED(rc))
             last_failure = rc;
         entry.alias = nullptr;
     }
-    for (u32 i = 0; i < s->nro_capacity; i++) {
-        RoLoadedImage& image = s->nro[i];
+    for (RoLoadedImage& image : s->nro) {
         if (image.mapped && !(image.mapped & RoImageState_Ready)) {
             const Result rc = roUnmapImage(s->process_handle, &image);
             if (R_FAILED(rc))
@@ -623,7 +498,6 @@ Result roSessionClose(RoSession* s) {
         svcCloseHandle(s->process_handle);
     s->process_handle = 0;
     s->process_id = 0;
-    s->attached = false;
 
     // As in stock RO's teardown, loaded NROs stay mapped: the process may
     // still be running them.
@@ -631,22 +505,13 @@ Result roSessionClose(RoSession* s) {
         s->nrr_source[i] = 0;
         s->nrr_size[i] = 0;
     }
-    std::free(s->nro);
-    s->nro = nullptr;
-    s->nro_capacity = 0;
-    for (RoJitMapping& entry : g_jit) {
-        if (entry.owner == s)
-            entry = RoJitMapping{};
+    for (RoLoadedImage& image : s->nro) {
+        image.base = 0;
+        image.mapped = 0;
     }
+    for (RoJitMapping& entry : s->jit)
+        entry = RoJitMapping{};
     return last_failure;
-}
-
-Handle roFindClientProcess(const RoSession* sessions, u32 num_sessions, u64 process_id) {
-    for (u32 i = 0; i < num_sessions; i++) {
-        if (sessions[i].process_handle && sessions[i].process_id == process_id)
-            return sessions[i].process_handle;
-    }
-    return INVALID_HANDLE;
 }
 
 Handle roDispatch(RoSession* sessions, u32 num_sessions, u32 index, void* base) {
@@ -655,14 +520,11 @@ Handle roDispatch(RoSession* sessions, u32 num_sessions, u32 index, void* base) 
         return INVALID_HANDLE;
 
     RoRequest request;
-    const RoParse parsed = roParseRequest(base, &request);
-    if (parsed != RoParse::Accepted) {
-        const Result rc = parsed == RoParse::UnknownCommand
-            ? Result(KAIHEN_RESULT_UNKNOWN_COMMAND) : RoResult_BadRequest;
+    if (!roParseRequest(base, &request)) {
         g_ro_diagnostics.rejected_requests++;
-        g_ro_diagnostics.last_result = rc;
+        g_ro_diagnostics.last_result = RoResult_BadRequest;
         closeRequestHandles(base);
-        roWriteReply(base, rc, 0, false);
+        roWriteReply(base, RoResult_BadRequest, 0, false);
         return INVALID_HANDLE;
     }
 

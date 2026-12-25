@@ -1,23 +1,7 @@
-/*
- * Copyright (c) ouncebrew
- *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms and conditions of the GNU General Public License,
- * version 2, as published by the Free Software Foundation.
- *
- * This program is distributed in the hope it will be useful, but WITHOUT
- * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License for
- * more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <http://www.gnu.org/licenses/>.
- */
-
+// SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <switch.h>
 #include "game_arm.h"
-#include "hen_reload.h"
 #include "../libkaihen/include/kaihen.h"
 
 // kaiHEN's CMIF interface
@@ -30,17 +14,12 @@ enum HenControlCommand {
     HenControlCommand_AdoptGameHandles1 = 6,
     HenControlCommand_StartGameArm = 7,
     HenControlCommand_GetGameStatus = 8,
-    HenControlCommand_GetLayeredFsStatus = 9,
     HenControlCommand_AdoptLoaderRoot = 10,
     HenControlCommand_AdoptServiceManager = 11,
     HenControlCommand_AdoptPlugin = 12,
     HenControlCommand_ReleaseControlPort = 13,
     HenControlCommand_CreateServiceManagerSession = 14,
     HenControlCommand_CloneFilesystemRoot = 15,
-    HenControlCommand_BeginReload = 16,
-    HenControlCommand_FinishReload = 17,
-    HenControlCommand_AdoptReloadClient = 18,
-    HenControlCommand_GetApplicationLaunchStatus = 25,
 };
 
 
@@ -153,36 +132,7 @@ NX_INLINE Result henStartGameArm(Service* s, Handle bootstrap_process) {
     );
 }
 
-/// Tell a new HEN that it replaces a running one. It is the first message: a
-/// HEN that does not know it answers KAIHEN_RESULT_UNKNOWN_COMMAND.
-NX_INLINE Result henBeginReload(Service* s, const HenReloadBegin* begin) {
-    return serviceDispatchIn(s, HenControlCommand_BeginReload, *begin);
-}
-
-/// COPY the server end of the session of the application that stays open
-/// during the reload, and its process handle.
-NX_INLINE Result henAdoptReloadClient(Service* s, Handle server, Handle process) {
-    return serviceDispatch(s, HenControlCommand_AdoptReloadClient,
-        .in_num_handles = 2,
-        .in_handles = {server, process});
-}
-
-/// Tell the new HEN that the old one is about to exit.
-NX_INLINE Result henFinishReload(Service* s, const HenReloadFinish* finish) {
-    return serviceDispatchIn(s, HenControlCommand_FinishReload, *finish);
-}
-
 NX_INLINE Result henGetGameStatus(Service* s, HenGameStatus* out) {
     return serviceDispatchOut(s, HenControlCommand_GetGameStatus, *out);
-}
-
-NX_INLINE Result henGetLayeredFsControlStatus(Service* s,
-                                               HenLayeredFsStatus* out) {
-    return serviceDispatchOut(s, HenControlCommand_GetLayeredFsStatus, *out);
-}
-
-NX_INLINE Result henGetApplicationLaunchControlStatus(Service* s,
-                                                       HenApplicationLaunchStatus* out) {
-    return serviceDispatchOut(s, HenControlCommand_GetApplicationLaunchStatus, *out);
 }
 
